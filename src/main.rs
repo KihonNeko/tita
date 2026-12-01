@@ -6,6 +6,7 @@ mod config;
 mod curriculum;
 mod data;
 mod i18n;
+mod midi;
 mod modes;
 mod morse;
 mod picker;

@@ -58,9 +58,50 @@ progress. Short sessions, several times a day, work best.
 | Words           | Mots             | Common words (French or English) made only of the letters you know.          |
 | Head copy       | Copie de tête    | The whole word plays first, then you type it from memory.                    |
 | Radio           | Radio            | Callsigns, Q codes and abbreviations, simulated contacts.                    |
-| Sending         | Émission         | Send Morse with the keyboard; tita decodes your rhythm.                      |
+| Sending         | Émission         | Send Morse with a key on a Vail adapter, or the keyboard; tita decodes it.   |
 | Statistics      | Statistiques     | Accuracy and reaction time per character, most frequent confusions.          |
 | Settings        | Réglages         | Language, speeds, tone, volume, session length, learning order.              |
+
+## Sending
+
+Pick **Sending**, choose your settings, press `Enter`:
+
+- **Exercise**: single characters, words made of the letters you know, or free
+  sending where everything you key is decoded.
+- **Number of exercises**: 10, 20, 30 or 50, then the summary. With a key or
+  an adapter the summary also grades your rhythm (length of dots and dashes,
+  spacing inside a character) and gives your real sending speed.
+- **Target speed**: 5 to 35 wpm, separate from the listening speeds.
+- **Decoder tolerance**: how long a silence ends a character.
+
+During an exercise `Tab` plays the target, `Enter` skips it, `Esc` ends the
+session.
+
+### With a Vail adapter
+
+Plug a [Vail adapter](https://vailadapter.com) (any version, including the
+Vail Lite USB stick) and open **Sending**: tita finds it over USB MIDI, shows
+its name at the top of the screen, and sets it up for you.
+
+- **Keyer (adapter)**: what the adapter does with your key. *Straight key* for
+  a straight key, *Iambic A/B* for a dual paddle, and so on. The Vail Lite has
+  no buttons, so this is where you set it.
+- **Sidetone (adapter)**: the computer, or the adapter's own buzzer. The buzzer
+  has no delay; use it if you have one.
+
+The keyer type and the speed are stored in the adapter itself, so other
+software will find it as tita left it. On leaving the screen the adapter goes
+back to keyboard mode, as when you plug it in.
+
+On Linux tita talks to the adapter through `/dev/snd/midi*`; close other
+programs using it (a browser tab with Vail, for instance). If MIDI is not
+available, the adapter still works in its keyboard mode in terminals that
+support the kitty keyboard protocol (kitty, foot, Ghostty, recent Alacritty).
+
+### With the keyboard
+
+`.` or `j` sends a dot, `-` or `k` a dash. In the terminals listed above,
+`Space` or `Ctrl` held down works as a straight key.
 
 ## Characters
 

@@ -1,17 +1,26 @@
-//! Émission : l'utilisateur manipule au clavier, l'appli décode son rythme.
+//! Émission : l'utilisateur manipule, l'appli décode son rythme.
 //!
-//! Deux façons de manipuler, utilisables en même temps :
-//! - manipulateur droit (Espace maintenu), seulement si le terminal signale le
-//!   relâchement des touches (protocole clavier étendu « kitty ») ;
+//! Un écran de préparation (exercice, vitesse, manipulateur, tolérance), puis
+//! une série d'exercices : caractères, mots, ou émission libre.
+//!
+//! Trois façons de manipuler, utilisables en même temps :
+//! - un adaptateur Vail ou Vail Lite en USB MIDI (voir `crate::midi`) : il
+//!   cadence lui-même les éléments, on ne fait que les mesurer ;
+//! - manipulateur droit (Espace ou Ctrl maintenu), seulement si le terminal
+//!   signale le relâchement des touches (protocole clavier étendu « kitty ») ;
+//!   Ctrl est aussi ce qu'envoie l'adaptateur resté en mode clavier ;
 //! - deux touches (`.`/`j`/← pour le point, `-`/`k`/→ pour le trait), partout.
 
 use crate::app::{Ctx, Nav, Screen, Summary};
+use crate::config::{SendKind, Sidetone, Tolerance};
+use crate::data;
 use crate::i18n::t;
-use crate::morse::{self, Seg};
+use crate::midi::{self, Keyer, Midi};
+use crate::morse::{self, Seg, Timing};
 use crate::picker;
 use crate::ui::{self, bold, dim};
 use crossterm::event::{
-    KeyCode, KeyEvent, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    KeyCode, KeyEvent, KeyboardEnhancementFlags, ModifierKeyCode, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use ratatui::style::{Color, Modifier, Style};
@@ -23,9 +32,9 @@ use std::time::{Duration, Instant};
 
 // ───────────────────────── Décodeur de rythme (pur) ─────────────────────────
 
-/// Silence (en points) qui termine un caractère.
+/// Silences (en points) qui terminent un caractère, puis ajoutent un espace,
+/// tant que la tolérance n'en décide pas autrement.
 const CHAR_GAP_UNITS: f32 = 3.0;
-/// Silence (en points) qui ajoute un espace.
 const WORD_GAP_UNITS: f32 = 7.0;
 /// Un appui plus long que ce nombre de points est un trait.
 const DASH_THRESHOLD_UNITS: f32 = 2.0;
@@ -58,6 +67,76 @@ pub enum Decoded {
     Space,
 }
 
+/// Durées relevées sur une manipulation à la main (ou par l'adaptateur) :
+/// de quoi juger la régularité, indépendamment de la vitesse.
+#[derive(Clone, Debug, Default)]
+pub struct Rhythm {
+    dits: Vec<f32>,
+    dahs: Vec<f32>,
+    /// Silences entre deux éléments d'un même caractère.
+    gaps: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RhythmReport {
+    /// Note d'ensemble, 0..1.
+    pub score: f32,
+    /// Justesse des durées : un point vaut 1, un trait 3.
+    pub elements: f32,
+    /// Justesse des silences entre éléments (1 point), s'il y en a eu.
+    pub spacing: Option<f32>,
+    /// Vitesse réelle, d'après la durée moyenne du point.
+    pub wpm: f32,
+    /// Durée moyenne d'un trait rapportée à celle d'un point (idéal : 3).
+    pub ratio: Option<f32>,
+}
+
+impl RhythmReport {
+    pub fn grade(&self) -> char {
+        match self.score {
+            s if s >= 0.9 => 'A',
+            s if s >= 0.8 => 'B',
+            s if s >= 0.7 => 'C',
+            s if s >= 0.6 => 'D',
+            _ => 'F',
+        }
+    }
+}
+
+impl Rhythm {
+    /// En dessous, trop peu d'éléments pour juger.
+    const MIN_ELEMENTS: usize = 8;
+
+    /// Chaque durée est comparée au point moyen de l'opérateur, pas à la
+    /// vitesse réglée : émettre lentement mais régulièrement reste juste.
+    pub fn report(&self) -> Option<RhythmReport> {
+        let n = self.dits.len() + self.dahs.len();
+        if n < Self::MIN_ELEMENTS {
+            return None;
+        }
+        let (dits, dahs): (f32, f32) = (self.dits.iter().sum(), self.dahs.iter().sum());
+        let unit = (dits + dahs) / (self.dits.len() + 3 * self.dahs.len()) as f32;
+        if unit <= 0.0 {
+            return None;
+        }
+        let acc = |d: f32, ideal: f32| 1.0 - ((d - ideal).abs() / ideal).min(1.0);
+        let elements = (self.dits.iter().map(|d| acc(*d, unit)).sum::<f32>()
+            + self.dahs.iter().map(|d| acc(*d, 3.0 * unit)).sum::<f32>())
+            / n as f32;
+        let spacing = (!self.gaps.is_empty())
+            .then(|| self.gaps.iter().map(|g| acc(*g, unit)).sum::<f32>() / self.gaps.len() as f32);
+        let ratio = (dits > 0.0 && dahs > 0.0)
+            .then(|| (dahs / self.dahs.len() as f32) / (dits / self.dits.len() as f32));
+        Some(RhythmReport {
+            score: spacing.map_or(elements, |s| 0.6 * elements + 0.4 * s),
+            elements,
+            spacing,
+            wpm: 1.2 / unit,
+            ratio,
+        })
+    }
+}
+
 /// Transforme des instants d'appui/relâchement en éléments, puis en caractères.
 /// Aucune horloge interne : tous les instants sont fournis par l'appelant.
 pub struct Decoder {
@@ -67,11 +146,17 @@ pub struct Decoder {
     unit: Duration,
     /// Unité servant à mesurer le silence en cours.
     gap_unit: Duration,
+    /// Silences (en points) : fin de caractère, espace entre mots.
+    char_gap: f32,
+    word_gap: f32,
     pattern: String,
     down: Option<Instant>,
     /// Fin (audible) du dernier élément.
     last_end: Option<Instant>,
+    /// Le dernier élément a-t-il été mesuré (et non ajouté tout fait) ?
+    last_keyed: bool,
     space_due: bool,
+    rhythm: Rhythm,
 }
 
 impl Decoder {
@@ -81,14 +166,29 @@ impl Decoder {
             base: dit,
             unit: dit,
             gap_unit: dit,
+            char_gap: CHAR_GAP_UNITS,
+            word_gap: WORD_GAP_UNITS,
             pattern: String::new(),
             down: None,
             last_end: None,
+            last_keyed: false,
             space_due: false,
+            rhythm: Rhythm::default(),
         }
     }
 
+    /// Règle les silences (en points) qui terminent un caractère et un mot.
+    pub fn set_gaps(&mut self, char_gap: f32, word_gap: f32) {
+        self.char_gap = char_gap.max(1.5);
+        self.word_gap = word_gap.max(self.char_gap);
+    }
+
+    pub fn rhythm(&self) -> &Rhythm {
+        &self.rhythm
+    }
+
     /// Durée du point actuellement estimée.
+    #[cfg(test)]
     pub fn unit(&self) -> Duration {
         self.unit
     }
@@ -105,8 +205,12 @@ impl Decoder {
 
     /// Manipulateur enfoncé. Sans effet s'il l'est déjà (répétitions clavier).
     pub fn key_down(&mut self, now: Instant) {
-        if self.down.is_none() {
-            self.down = Some(now);
+        if self.down.is_some() {
+            return;
+        }
+        self.down = Some(now);
+        if let (false, true, Some(end)) = (self.pattern.is_empty(), self.last_keyed, self.last_end) {
+            self.rhythm.gaps.push(now.saturating_duration_since(end).as_secs_f32());
         }
     }
 
@@ -129,8 +233,13 @@ impl Decoder {
         let unit = (1.0 - ADAPT_RATE) * self.unit.as_secs_f32() + ADAPT_RATE * sample;
         self.unit = Duration::from_secs_f32(unit.clamp(ADAPT_MIN * base, ADAPT_MAX * base));
         self.gap_unit = self.unit;
+        match elem {
+            Elem::Dot => self.rhythm.dits.push(held.as_secs_f32()),
+            Elem::Dash => self.rhythm.dahs.push(held.as_secs_f32()),
+        }
         self.pattern.push(elem.symbol());
         self.last_end = Some(now);
+        self.last_keyed = true;
         Some(elem)
     }
 
@@ -145,6 +254,7 @@ impl Decoder {
     pub fn push(&mut self, elem: Elem, end: Instant) {
         self.pattern.push(elem.symbol());
         self.last_end = Some(end);
+        self.last_keyed = false;
         self.gap_unit = self.base;
     }
 
@@ -157,19 +267,19 @@ impl Decoder {
         let silence = now.saturating_duration_since(self.last_end?).as_secs_f32();
         let unit = self.gap_unit.as_secs_f32();
         if !self.pattern.is_empty() {
-            if silence >= CHAR_GAP_UNITS * unit {
+            if silence >= self.char_gap * unit {
                 let pattern = std::mem::take(&mut self.pattern);
                 self.space_due = true;
                 return Some(Decoded::Char { ch: morse::decode(&pattern), pattern });
             }
-        } else if self.space_due && silence >= WORD_GAP_UNITS * unit {
+        } else if self.space_due && silence >= self.word_gap * unit {
             self.space_due = false;
             return Some(Decoded::Space);
         }
         None
     }
 
-    /// Oublie la saisie en cours (le rythme estimé est conservé).
+    /// Oublie la saisie en cours (le rythme estimé et les relevés sont conservés).
     pub fn reset(&mut self) {
         self.pattern.clear();
         self.down = None;
@@ -189,8 +299,6 @@ fn pretty(pattern: &str) -> String {
 
 // ───────────────────────────────── Écran ─────────────────────────────────
 
-/// Nombre de cibles d'un seul caractère avant de passer aux groupes.
-const SINGLE_ROUNDS: u32 = 5;
 /// Pause avant la cible suivante (plus longue après une erreur, pour lire).
 const NEXT_DELAY: Duration = Duration::from_millis(1200);
 const NEXT_DELAY_ERR: Duration = Duration::from_millis(2500);
@@ -199,6 +307,172 @@ const STUCK_AFTER: Duration = Duration::from_secs(2);
 /// File audio maximale en mode deux touches (les appuis en trop sont ignorés).
 const MAX_QUEUE: Duration = Duration::from_millis(1500);
 const FREE_TEXT_MAX: usize = 600;
+/// Nombre d'exercices proposés par session.
+const COUNTS: [u32; 4] = [10, 20, 30, 50];
+pub const SEND_WPM: (f32, f32) = (5.0, 35.0);
+/// En dessous, pas assez de mots connus : on émet des groupes de lettres.
+const MIN_WORDS: usize = 6;
+/// Délai avant d'envoyer à l'adaptateur un réglage qu'on est en train de
+/// changer : chaque envoi est écrit dans sa mémoire flash.
+const SETUP_DEBOUNCE: Duration = Duration::from_millis(700);
+
+/// Ce qui tient le manipulateur enfoncé (plusieurs sources à la fois).
+const SRC_SPACE: u8 = 1;
+const SRC_LCTRL: u8 = 2;
+const SRC_RCTRL: u8 = 4;
+const SRC_MIDI: u8 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Setup,
+    Run,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Kind,
+    Count,
+    Wpm,
+    Keyer,
+    Tolerance,
+    Sidetone,
+}
+
+const ROWS: &[Row] = &[Row::Kind, Row::Count, Row::Wpm, Row::Keyer, Row::Tolerance, Row::Sidetone];
+
+/// Élément suivant (ou précédent) d'une liste, en boucle.
+fn cycle<T: Copy + PartialEq>(all: &[T], cur: T, dir: i32) -> T {
+    let i = all.iter().position(|x| *x == cur).unwrap_or(0) as i32;
+    all[(i + dir).rem_euclid(all.len() as i32) as usize]
+}
+
+/// Nombre court, avec la virgule en français : `3`, `2,5`.
+fn num(x: f32) -> String {
+    let s = if x.fract().abs() < 0.05 { format!("{x:.0}") } else { format!("{x:.1}") };
+    if crate::i18n::is_en() { s } else { s.replace('.', ",") }
+}
+
+fn send_wpm(ctx: &Ctx) -> f32 {
+    ctx.cfg.send_wpm.clamp(SEND_WPM.0, SEND_WPM.1)
+}
+
+fn tolerance_name(tol: Tolerance) -> &'static str {
+    match tol {
+        Tolerance::Auto => "Auto",
+        Tolerance::Relaxed => t("Souple", "Relaxed"),
+        Tolerance::Standard => "Standard",
+        Tolerance::Strict => t("Stricte", "Strict"),
+    }
+}
+
+impl Row {
+    fn label(self) -> &'static str {
+        match self {
+            Row::Kind => t("Exercice", "Exercise"),
+            Row::Count => t("Nombre d'exercices", "Number of exercises"),
+            Row::Wpm => t("Vitesse visée", "Target speed"),
+            Row::Keyer => t("Manipulateur (adaptateur)", "Keyer (adapter)"),
+            Row::Tolerance => t("Tolérance du décodeur", "Decoder tolerance"),
+            Row::Sidetone => t("Retour sonore (adaptateur)", "Sidetone (adapter)"),
+        }
+    }
+
+    fn value(self, ctx: &Ctx) -> String {
+        let c = &ctx.cfg;
+        match self {
+            Row::Kind => match c.send_kind {
+                SendKind::Chars => t("Caractères", "Characters"),
+                SendKind::Words => t("Mots", "Words"),
+                SendKind::Free => t("Émission libre", "Free sending"),
+            }
+            .to_string(),
+            Row::Count if c.send_kind == SendKind::Free => "—".to_string(),
+            Row::Count => c.send_count.to_string(),
+            Row::Wpm => crate::tr!("{:.0} mots/min", "{:.0} wpm", send_wpm(ctx)),
+            Row::Keyer => c.keyer.label().to_string(),
+            Row::Tolerance => match c.send_tolerance {
+                Tolerance::Auto => format!("Auto ({})", tolerance_name(Tolerance::Auto.resolve(c.keyer)).to_lowercase()),
+                other => tolerance_name(other).to_string(),
+            },
+            Row::Sidetone => match c.sidetone {
+                Sidetone::Computer => t("Ordinateur", "Computer"),
+                Sidetone::Adapter => t("Buzzer de l'adaptateur", "Adapter buzzer"),
+            }
+            .to_string(),
+        }
+    }
+
+    fn help(self) -> &'static str {
+        match self {
+            Row::Kind => t(
+                "Caractères : un caractère à la fois, parmi ceux que tu as débloqués. Mots : des mots \
+                 courants faits de ces lettres (des groupes de lettres s'il y en a trop peu). \
+                 Émission libre : manipule ce que tu veux, tout est décodé.",
+                "Characters: one character at a time, among those you have unlocked. Words: common \
+                 words made of these letters (groups of letters if there are too few). Free sending: \
+                 key anything you like, it is all decoded.",
+            ),
+            Row::Count => t(
+                "La session s'arrête après ce nombre d'exercices et affiche le bilan. Échap l'arrête avant.",
+                "The session stops after this many exercises and shows the summary. Esc stops it earlier.",
+            ),
+            Row::Wpm => t(
+                "Vitesse des points et des traits. Elle est envoyée à l'adaptateur, qui cadence les \
+                 éléments à ta place sauf en manipulateur droit. Commence lentement : émettre à 12 \
+                 mots/min proprement vaut mieux qu'à 20 en bafouillant.",
+                "Speed of the dots and dashes. It is sent to the adapter, which times the elements \
+                 for you except with a straight key. Start slowly: sending cleanly at 12 wpm beats \
+                 stumbling at 20.",
+            ),
+            Row::Keyer => t(
+                "Ce que l'adaptateur fait de tes contacts. Manipulateur droit pour une pioche (clé \
+                 simple) ; Iambique A ou B pour un manipulateur à deux palettes. Ce réglage et la \
+                 vitesse sont enregistrés dans l'adaptateur : il les garde pour les autres logiciels.",
+                "What the adapter does with your contacts. Straight key for a simple key; Iambic A \
+                 or B for a dual paddle. This setting and the speed are saved in the adapter: it \
+                 keeps them for other software.",
+            ),
+            Row::Tolerance => t(
+                "Silence à laisser pour qu'un caractère soit décodé, puis pour un espace. Souple : 5 \
+                 et 10 points, pour une manipulation à la main. Standard : 3 et 7. Stricte : 2,5 et \
+                 6, au plus près du trafic réel. Auto choisit selon le manipulateur.",
+                "Silence to leave for a character to be decoded, then for a space. Relaxed: 5 and \
+                 10 dots, for keying by hand. Standard: 3 and 7. Strict: 2.5 and 6, closest to \
+                 on-air timing. Auto picks according to the keyer.",
+            ),
+            Row::Sidetone => t(
+                "Qui fait le son quand tu manipules sur l'adaptateur. Son buzzer répond sans \
+                 aucun retard ; le son de l'ordinateur arrive un peu après le geste. L'autre \
+                 est coupé pour éviter l'écho. Sur un Vail Lite, le buzzer est une pièce à \
+                 câbler soi-même.",
+                "What makes the sound when you key on the adapter. Its buzzer answers with no \
+                 delay at all; the computer sound comes slightly after the gesture. The other \
+                 one is muted to avoid an echo. On a Vail Lite the buzzer is a part you wire \
+                 yourself.",
+            ),
+        }
+    }
+
+    fn adjust(self, dir: i32, ctx: &mut Ctx) {
+        let dir = dir.signum();
+        let c = &mut ctx.cfg;
+        match self {
+            Row::Kind => c.send_kind = cycle(&[SendKind::Chars, SendKind::Words, SendKind::Free], c.send_kind, dir),
+            Row::Count => {
+                // Valeur du fichier hors liste : repartir de la plus proche.
+                let i = (0..COUNTS.len()).min_by_key(|i| COUNTS[*i].abs_diff(c.send_count)).unwrap_or(0) as i32;
+                c.send_count = COUNTS[(i + dir).clamp(0, COUNTS.len() as i32 - 1) as usize];
+            }
+            Row::Wpm => c.send_wpm = (c.send_wpm.round() + dir as f32).clamp(SEND_WPM.0, SEND_WPM.1),
+            Row::Keyer => c.keyer = cycle(&Keyer::ALL, c.keyer, dir),
+            Row::Tolerance => {
+                let all = [Tolerance::Auto, Tolerance::Relaxed, Tolerance::Standard, Tolerance::Strict];
+                c.send_tolerance = cycle(&all, c.send_tolerance, dir);
+            }
+            Row::Sidetone => c.sidetone = cycle(&[Sidetone::Computer, Sidetone::Adapter], c.sidetone, dir),
+        }
+    }
+}
 
 struct Miss {
     expected: char,
@@ -207,21 +481,39 @@ struct Miss {
 }
 
 pub struct SendMode {
+    phase: Phase,
+    /// Ligne choisie dans l'écran de préparation.
+    sel: usize,
     /// Le terminal signale-t-il les relâchements ? `None` : pas encore testé.
     releases: Option<bool>,
     /// Vrai si nous avons activé le protocole clavier étendu (à désactiver).
     pushed: bool,
-    free: bool,
+    midi: Option<Midi>,
+    /// Nom de l'adaptateur reconnu, s'il y en a un.
+    adapter: Option<String>,
+    /// Adaptateur vu mais impossible à ouvrir.
+    blocked: Option<String>,
+    /// Réglages modifiés, à envoyer à l'adaptateur à cet instant.
+    setup_due: Option<Instant>,
+    /// Sources qui tiennent le manipulateur enfoncé (`SRC_*`).
+    held: u8,
+    /// Exercice en cours (copie du réglage au lancement).
+    kind: SendKind,
+    /// Durée du point à la vitesse visée, en secondes.
+    dit: f32,
     dec: Decoder,
+    words: Vec<&'static str>,
     target: Vec<char>,
     /// Caractères décodés pour la cible en cours : (reçu, juste ?).
     results: Vec<(char, bool)>,
-    rounds: u32,
+    /// Exercices terminés.
+    done: u32,
     next_at: Option<Instant>,
     last_miss: Option<Miss>,
     total: u32,
     correct: u32,
     misses: Vec<(char, u32)>,
+    /// Texte décodé hors exercice : essai de l'écran de préparation, mode libre.
     free_text: String,
     started: Option<Instant>,
     /// Appui bloqué coupé d'office : ignorer Espace jusqu'au relâchement.
@@ -232,13 +524,22 @@ pub struct SendMode {
 impl SendMode {
     pub fn new() -> Self {
         SendMode {
+            phase: Phase::Setup,
+            sel: 0,
             releases: None,
             pushed: false,
-            free: false,
+            midi: None,
+            adapter: None,
+            blocked: None,
+            setup_due: None,
+            held: 0,
+            kind: SendKind::Chars,
+            dit: 0.06,
             dec: Decoder::new(Duration::from_millis(60)),
+            words: Vec::new(),
             target: Vec::new(),
             results: Vec::new(),
-            rounds: 0,
+            done: 0,
             next_at: None,
             last_miss: None,
             total: 0,
@@ -263,7 +564,62 @@ impl SendMode {
         self.releases == Some(true)
     }
 
+    fn free(&self) -> bool {
+        self.phase == Phase::Setup || self.kind == SendKind::Free
+    }
+
+    fn adapter_setup(ctx: &Ctx) -> midi::Setup {
+        midi::Setup {
+            keyer: ctx.cfg.keyer,
+            dit_ms: 1200.0 / send_wpm(ctx),
+            buzzer: ctx.cfg.sidetone == Sidetone::Adapter,
+            freq: ctx.cfg.freq,
+        }
+    }
+
+    /// Nouveau décodeur à la vitesse et à la tolérance réglées.
+    fn rebuild(&mut self, ctx: &Ctx) {
+        self.dit = 1.2 / send_wpm(ctx);
+        self.dec = Decoder::new(Duration::from_secs_f32(self.dit));
+        let (char_gap, word_gap) = ctx.cfg.send_tolerance.gaps(ctx.cfg.keyer);
+        self.dec.set_gaps(char_gap, word_gap);
+    }
+
+    /// Coupe tout son et oublie les appuis en cours.
+    fn silence(&mut self, ctx: &Ctx) {
+        self.held = 0;
+        self.dec.cancel_key();
+        ctx.audio.set_key(false);
+        ctx.audio.stop();
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) {
+        self.silence(ctx);
+        self.rebuild(ctx);
+        if let Some(m) = &self.midi {
+            m.configure(Self::adapter_setup(ctx));
+        }
+        self.setup_due = None;
+        self.kind = ctx.cfg.send_kind;
+        self.words = if self.kind == SendKind::Words {
+            data::words(ctx.cfg.lang, &ctx.chars()).into_iter().filter(|w| (2..=7).contains(&w.len())).collect()
+        } else {
+            Vec::new()
+        };
+        self.phase = Phase::Run;
+        self.free_text.clear();
+        self.target.clear();
+        self.last_miss = None;
+        self.misses.clear();
+        (self.done, self.total, self.correct) = (0, 0, 0);
+        self.started = None;
+        if self.kind != SendKind::Free {
+            self.new_target(ctx);
+        }
+    }
+
     fn new_target(&mut self, ctx: &Ctx) {
+        use rand::Rng;
         let chars = ctx.chars();
         let mut rng = rand::rng();
         self.results.clear();
@@ -272,19 +628,23 @@ impl SendMode {
             self.target.clear();
             return;
         }
-        if self.rounds < SINGLE_ROUNDS {
-            let avoid = self.target.first().copied();
-            self.target = vec![picker::pick(&chars, &ctx.stats, avoid, &mut rng)];
+        let previous = std::mem::take(&mut self.target);
+        self.target = if self.kind != SendKind::Words {
+            vec![picker::pick(&chars, &ctx.stats, previous.first().copied(), &mut rng)]
+        } else if self.words.len() >= MIN_WORDS {
+            let mut word = self.words[rng.random_range(0..self.words.len())];
+            if word.chars().eq(previous.iter().copied()) {
+                word = self.words[rng.random_range(0..self.words.len())];
+            }
+            word.chars().collect()
         } else {
-            use rand::Rng;
             let len = rng.random_range(2..=4);
-            self.target = picker::group(&chars, &ctx.stats, len, &mut rng).chars().collect();
-        }
-        self.rounds += 1;
+            picker::group(&chars, &ctx.stats, len, &mut rng).chars().collect()
+        };
     }
 
     fn handle(&mut self, d: Decoded, ctx: &Ctx, now: Instant) {
-        if self.free {
+        if self.free() {
             match d {
                 Decoded::Char { ch, .. } => self.free_text.push(ch.unwrap_or('?')),
                 Decoded::Space => {
@@ -314,17 +674,19 @@ impl SendMode {
             self.last_miss = Some(Miss { expected, got: ch, pattern });
         }
         if self.results.len() >= self.target.len() {
+            self.done += 1;
             let had_error = self.results.iter().any(|(_, ok)| !ok);
             let delay = if had_error && ctx.cfg.show_pattern_on_error { NEXT_DELAY_ERR } else { NEXT_DELAY };
             self.next_at = Some(now + delay);
         }
     }
 
+    /// Point ou trait tout fait (deux touches, ou palettes brutes de l'adaptateur).
     fn element(&mut self, elem: Elem, ctx: &Ctx, now: Instant) {
         if ctx.audio.pending() > MAX_QUEUE {
             return;
         }
-        let dit = ctx.timing().dit();
+        let dit = self.dit;
         let secs = match elem {
             Elem::Dot => dit,
             Elem::Dash => 3.0 * dit,
@@ -338,55 +700,92 @@ impl SendMode {
         self.started.get_or_insert(now);
     }
 
+    /// Manipulateur enfoncé par la source `src`, à l'instant `at`.
+    fn key_down(&mut self, src: u8, ctx: &Ctx, at: Instant) {
+        let was = self.held;
+        self.held |= src;
+        if was != 0 {
+            return;
+        }
+        self.dec.key_down(at);
+        // L'adaptateur a son propre buzzer : ne pas doubler le son.
+        if src == SRC_SPACE || ctx.cfg.sidetone == Sidetone::Computer {
+            ctx.audio.set_key(true);
+        }
+    }
+
+    fn key_up(&mut self, src: u8, ctx: &Ctx, at: Instant) {
+        self.held &= !src;
+        if self.held != 0 {
+            return;
+        }
+        ctx.audio.set_key(false);
+        if self.dec.key_up(at).is_some() {
+            self.started.get_or_insert(at);
+        }
+    }
+
+    fn midi_event(&mut self, ev: midi::Event, ctx: &Ctx, now: Instant) {
+        match ev {
+            midi::Event::Up(name) => {
+                self.adapter = Some(name);
+                self.blocked = None;
+            }
+            midi::Event::Blocked(name) => self.blocked = Some(name),
+            midi::Event::Down => {
+                self.adapter = None;
+                self.key_up(SRC_MIDI, ctx, now);
+            }
+            midi::Event::Key { note: 0, down: true, at } => self.key_down(SRC_MIDI, ctx, at),
+            midi::Event::Key { note: 0, down: false, at } => self.key_up(SRC_MIDI, ctx, at),
+            midi::Event::Key { note: 1, down: true, .. } => self.element(Elem::Dot, ctx, now),
+            midi::Event::Key { note: 2, down: true, .. } => self.element(Elem::Dash, ctx, now),
+            midi::Event::Key { .. } => {}
+        }
+    }
+
+    fn finish(&mut self, ctx: &mut Ctx, now: Instant) -> Nav {
+        self.silence(ctx);
+        let mut notes = Vec::new();
+        if let Some(r) = self.dec.rhythm().report() {
+            let detail = match r.spacing {
+                Some(s) => crate::tr!(
+                    "éléments {:.0} %, silences {:.0} %",
+                    "elements {:.0}%, gaps {:.0}%",
+                    r.elements * 100.0,
+                    s * 100.0
+                ),
+                None => crate::tr!("éléments {:.0} %", "elements {:.0}%", r.elements * 100.0),
+            };
+            notes.push(crate::tr!(
+                "Rythme      {} ({:.0} %) : {detail}",
+                "Rhythm      {} ({:.0}%): {detail}",
+                r.grade(),
+                r.score * 100.0
+            ));
+            let ratio = r.ratio.map(|x| crate::tr!(", trait/point {}", ", dash/dot {}", num(x))).unwrap_or_default();
+            notes.push(crate::tr!(
+                "Émission    ≈ {:.0} mots/min{ratio}",
+                "Sending     ≈ {:.0} wpm{ratio}",
+                r.wpm
+            ));
+        }
+        let wpm = 1.2 / self.dit;
+        ctx.finish(Summary {
+            mode: t("Émission", "Sending").into(),
+            elapsed: self.started.map(|s| now.saturating_duration_since(s)).unwrap_or_default(),
+            total: self.total,
+            correct: self.correct,
+            timing: Timing::new(wpm, wpm),
+            can_unlock: false,
+            misses: std::mem::take(&mut self.misses),
+            notes,
+        })
+    }
+
     fn key(&mut self, key: KeyEvent, ctx: &mut Ctx, now: Instant) -> Nav {
+        // Manipulation et effacement : les mêmes touches dans les deux écrans.
         match key.code {
-            KeyCode::Esc => {
-                ctx.audio.set_key(false);
-                if self.total == 0 {
-                    return Nav::Back;
-                }
-                let mut notes = Vec::new();
-                if self.straight() {
-                    notes.push(crate::tr!(
-                        "Ton rythme : point d'environ {} ms",
-                        "Your rhythm: dot of about {} ms",
-                        self.dec.unit().as_millis()
-                    ));
-                }
-                return ctx.finish(Summary {
-                    mode: t("Émission", "Sending").into(),
-                    elapsed: self.started.map(|s| now.saturating_duration_since(s)).unwrap_or_default(),
-                    total: self.total,
-                    correct: self.correct,
-                    timing: ctx.timing(),
-                    can_unlock: false,
-                    misses: std::mem::take(&mut self.misses),
-                    notes,
-                });
-            }
-            KeyCode::Tab => {
-                self.free = !self.free;
-                self.dec.reset();
-                ctx.audio.set_key(false);
-                ctx.audio.stop();
-                if !self.free && (self.target.is_empty() || self.results.len() >= self.target.len()) {
-                    self.new_target(ctx);
-                }
-            }
-            KeyCode::Enter if !self.free => {
-                self.dec.reset();
-                ctx.audio.set_key(false);
-                ctx.audio.stop();
-                self.new_target(ctx);
-            }
-            KeyCode::Backspace | KeyCode::Delete => {
-                self.dec.reset();
-                ctx.audio.set_key(false);
-                ctx.audio.stop();
-                if self.free {
-                    self.free_text.clear();
-                }
-            }
             KeyCode::Char(' ') if self.straight() => {
                 let prev = self.last_space.replace(now);
                 if self.muted {
@@ -398,16 +797,109 @@ impl SendMode {
                     }
                     self.muted = false;
                 }
-                if self.dec.down_since().is_none() {
-                    self.dec.key_down(now);
-                    ctx.audio.set_key(true);
+                self.key_down(SRC_SPACE, ctx, now);
+                return Nav::Stay;
+            }
+            // Ctrl : l'utilisateur, ou l'adaptateur resté en mode clavier.
+            KeyCode::Modifier(ModifierKeyCode::LeftControl) if self.straight() => {
+                self.key_down(SRC_LCTRL, ctx, now);
+                return Nav::Stay;
+            }
+            KeyCode::Modifier(ModifierKeyCode::RightControl) if self.straight() => {
+                self.key_down(SRC_RCTRL, ctx, now);
+                return Nav::Stay;
+            }
+            KeyCode::Char('.') | KeyCode::Char('j') | KeyCode::Char('J') => {
+                self.element(Elem::Dot, ctx, now);
+                return Nav::Stay;
+            }
+            KeyCode::Char('-') | KeyCode::Char('k') | KeyCode::Char('K') => {
+                self.element(Elem::Dash, ctx, now);
+                return Nav::Stay;
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                self.silence(ctx);
+                self.dec.reset();
+                if self.free() {
+                    self.free_text.clear();
                 }
+                return Nav::Stay;
             }
-            KeyCode::Char('.') | KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Left => {
-                self.element(Elem::Dot, ctx, now)
+            _ => {}
+        }
+        match self.phase {
+            Phase::Setup => self.setup_key(key, ctx, now),
+            Phase::Run => self.run_key(key, ctx, now),
+        }
+    }
+
+    fn setup_key(&mut self, key: KeyEvent, ctx: &mut Ctx, now: Instant) -> Nav {
+        let n = ROWS.len();
+        let dir = match key.code {
+            KeyCode::Up => {
+                self.sel = (self.sel + n - 1) % n;
+                return Nav::Stay;
             }
-            KeyCode::Char('-') | KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Right => {
-                self.element(Elem::Dash, ctx, now)
+            KeyCode::Down => {
+                self.sel = (self.sel + 1) % n;
+                return Nav::Stay;
+            }
+            KeyCode::Home => {
+                self.sel = 0;
+                return Nav::Stay;
+            }
+            KeyCode::End => {
+                self.sel = n - 1;
+                return Nav::Stay;
+            }
+            KeyCode::Enter => {
+                self.start(ctx);
+                return Nav::Stay;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => return Nav::Back,
+            KeyCode::Left => -1,
+            KeyCode::Right => 1,
+            _ => return Nav::Stay,
+        };
+        let row = ROWS[self.sel.min(n - 1)];
+        row.adjust(dir, ctx);
+        if matches!(row, Row::Wpm | Row::Keyer | Row::Tolerance) {
+            // L'essai en bas de l'écran suit tout de suite les nouveaux réglages.
+            self.silence(ctx);
+            self.rebuild(ctx);
+        }
+        if matches!(row, Row::Wpm | Row::Keyer | Row::Sidetone) {
+            self.setup_due = Some(now + SETUP_DEBOUNCE);
+        }
+        Nav::Stay
+    }
+
+    fn run_key(&mut self, key: KeyEvent, ctx: &mut Ctx, now: Instant) -> Nav {
+        match key.code {
+            KeyCode::Esc => {
+                if self.total > 0 {
+                    return self.finish(ctx, now);
+                }
+                // Rien d'émis : retour à la préparation, sans bilan.
+                self.silence(ctx);
+                self.dec.reset();
+                self.free_text.clear();
+                self.phase = Phase::Setup;
+            }
+            KeyCode::Left => self.element(Elem::Dot, ctx, now),
+            KeyCode::Right => self.element(Elem::Dash, ctx, now),
+            KeyCode::Tab if self.kind != SendKind::Free && !self.target.is_empty() => {
+                // Écouter la cible, à la vitesse visée.
+                self.silence(ctx);
+                self.dec.reset();
+                let text: String = self.target.iter().collect();
+                let wpm = 1.2 / self.dit;
+                ctx.audio.play(&text, Timing::new(wpm, wpm));
+            }
+            KeyCode::Enter if self.kind != SendKind::Free => {
+                self.silence(ctx);
+                self.dec.reset();
+                self.new_target(ctx);
             }
             _ => {}
         }
@@ -415,132 +907,250 @@ impl SendMode {
     }
 
     fn release(&mut self, key: KeyEvent, ctx: &mut Ctx, now: Instant) {
-        if key.code != KeyCode::Char(' ') {
-            return;
-        }
-        ctx.audio.set_key(false);
-        if self.muted {
-            self.muted = false;
-            return;
-        }
-        if self.dec.key_up(now).is_some() {
-            self.started.get_or_insert(now);
+        match key.code {
+            KeyCode::Char(' ') => {
+                // Relâchement après un appui coupé d'office : simple réarmement.
+                self.muted = false;
+                self.key_up(SRC_SPACE, ctx, now);
+            }
+            KeyCode::Modifier(ModifierKeyCode::LeftControl) => self.key_up(SRC_LCTRL, ctx, now),
+            KeyCode::Modifier(ModifierKeyCode::RightControl) => self.key_up(SRC_RCTRL, ctx, now),
+            _ => {}
         }
     }
 
-    fn tick(&mut self, ctx: &mut Ctx, now: Instant) {
+    fn tick(&mut self, ctx: &mut Ctx, now: Instant) -> Nav {
+        while let Some(ev) = self.midi.as_ref().and_then(|m| m.poll()) {
+            self.midi_event(ev, ctx, now);
+        }
+        if self.setup_due.is_some_and(|due| now >= due) {
+            self.setup_due = None;
+            if let Some(m) = &self.midi {
+                m.configure(Self::adapter_setup(ctx));
+            }
+        }
         if let Some(since) = self.dec.down_since() {
             if now.saturating_duration_since(since) > STUCK_AFTER {
+                self.muted = self.held & SRC_SPACE != 0;
+                self.held = 0;
                 self.dec.cancel_key();
                 ctx.audio.set_key(false);
-                self.muted = true;
                 self.last_space = Some(now);
             }
         }
         while let Some(d) = self.dec.poll(now) {
             self.handle(d, ctx, now);
         }
-        if !self.free && self.next_at.is_some_and(|t| now >= t) {
+        if self.phase == Phase::Run && self.next_at.is_some_and(|t| now >= t) {
+            if self.done >= ctx.cfg.send_count.max(1) {
+                return self.finish(ctx, now);
+            }
             self.dec.reset();
             self.new_target(ctx);
         }
-    }
-}
-
-/// Le terminal signale-t-il les relâchements de touche ?
-fn probe_releases() -> bool {
-    if cfg!(test) || !io::stdout().is_terminal() {
-        return false;
-    }
-    matches!(crossterm::terminal::supports_keyboard_enhancement(), Ok(true))
-}
-
-impl Screen for SendMode {
-    fn on_enter(&mut self, ctx: &mut Ctx) {
-        ctx.audio.stop();
-        ctx.audio.set_key(false);
-        ctx.apply_audio();
-        let unit = self.dec.unit();
-        self.dec = Decoder::new(Duration::from_secs_f32(ctx.timing().dit()));
-        if self.started.is_some() {
-            // Retour sur l'écran : garder le rythme déjà estimé si possible.
-            let base = self.dec.base.as_secs_f32();
-            self.dec.unit = Duration::from_secs_f32(
-                unit.as_secs_f32().clamp(ADAPT_MIN * base, ADAPT_MAX * base),
-            );
-        }
-        if self.releases.is_none() {
-            self.releases = Some(probe_releases());
-        }
-        if self.straight() && !self.pushed && !cfg!(test) {
-            let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
-            if crossterm::execute!(io::stdout(), PushKeyboardEnhancementFlags(flags)).is_ok() {
-                self.pushed = true;
-            } else {
-                self.releases = Some(false);
-            }
-        }
-        if self.target.is_empty() {
-            self.new_target(ctx);
-        }
-    }
-
-    fn on_leave(&mut self, ctx: &mut Ctx) {
-        ctx.audio.set_key(false);
-        ctx.audio.stop();
-        self.dec.cancel_key();
-        self.pop_flags();
-    }
-
-    fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Nav {
-        self.key(key, ctx, Instant::now())
-    }
-
-    fn on_key_release(&mut self, key: KeyEvent, ctx: &mut Ctx) {
-        self.release(key, ctx, Instant::now());
-    }
-
-    fn on_tick(&mut self, ctx: &mut Ctx) -> Nav {
-        self.tick(ctx, Instant::now());
         Nav::Stay
     }
 
-    fn draw(&mut self, f: &mut Frame, ctx: &Ctx) {
-        let keys = if self.straight() { t("Espace . -", "Space . -") } else { ". -" };
-        let other = if self.free { t("exercice", "exercise") } else { t("mode libre", "free mode") };
-        let mut hints = vec![(keys, t("manipuler", "key")), ("Tab", other)];
-        if self.free {
-            hints.push((t("Retour arr.", "Backspace"), t("effacer", "clear")));
-        } else {
-            hints.push((t("Entrée", "Enter"), t("passer", "skip")));
+    /// État de l'adaptateur, sur une ligne.
+    fn adapter_line(&self) -> Line<'static> {
+        let label = Span::styled(t("Adaptateur ", "Adapter    "), dim());
+        match &self.adapter {
+            Some(name) => Line::from(vec![
+                label,
+                Span::styled(format!("● {name}"), bold(ui::OK)),
+                Span::styled(t("  relié en MIDI", "  connected over MIDI"), dim()),
+            ]),
+            None => match &self.blocked {
+                Some(name) => Line::from(vec![
+                    label,
+                    Span::styled(
+                        crate::tr!(
+                            "○ {name} : port MIDI occupé ou inaccessible (autre logiciel ouvert ?)",
+                            "○ {name}: MIDI port busy or not accessible (other software open?)"
+                        ),
+                        bold(ui::WARN),
+                    ),
+                ]),
+                None => Line::from(vec![
+                    label,
+                    Span::styled(
+                        t(
+                            "○ aucun adaptateur Vail détecté : manipulation au clavier",
+                            "○ no Vail adapter detected: keying with the keyboard",
+                        ),
+                        dim(),
+                    ),
+                ]),
+            },
         }
-        hints.push((t("Échap", "Esc"), t("terminer", "finish")));
-        let title = if self.free {
-            t("Émission — mode libre", "Sending — free mode")
+    }
+
+    /// Ligne « Saisie » : motif en cours et témoin d'appui.
+    fn input_line(&self) -> Line<'static> {
+        let pat = self.dec.pattern();
+        let mut input = vec![Span::styled(t("Saisie     ", "Input      "), dim())];
+        if pat.is_empty() {
+            input.push(Span::styled("—", dim()));
         } else {
-            t("Émission — exercice", "Sending — exercise")
+            input.push(Span::styled(pretty(pat), bold(ui::ACCENT)));
+        }
+        if self.dec.down_since().is_some() {
+            input.push(Span::styled("  ▮", bold(ui::WARN)));
+        }
+        Line::from(input)
+    }
+
+    /// Rappel des touches et des silences attendus, en bas d'écran.
+    fn help_lines(&self, ctx: &Ctx, arrows: bool) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        lines.push(Line::styled(
+            if arrows {
+                t(
+                    "Clavier :  .  j  ←  = point     -  k  →  = trait",
+                    "Keyboard:  .  j  ←  = dot     -  k  →  = dash",
+                )
+            } else {
+                t("Clavier :  .  j  = point     -  k  = trait", "Keyboard:  .  j  = dot     -  k  = dash")
+            },
+            dim(),
+        ));
+        lines.push(Line::styled(
+            if self.straight() {
+                t(
+                    "Espace ou Ctrl maintenu = manipulateur droit : appui court = point, long = trait.",
+                    "Space or Ctrl held = straight key: short press = dot, long press = dash.",
+                )
+            } else {
+                t(
+                    "Ton terminal ne signale pas le relâchement des touches : pas de manipulateur droit (Espace) ici.",
+                    "Your terminal does not report key releases: no straight key (Space) here.",
+                )
+            },
+            dim(),
+        ));
+        let (char_gap, word_gap) = ctx.cfg.send_tolerance.gaps(ctx.cfg.keyer);
+        lines.push(Line::styled(
+            crate::tr!(
+                "Un silence de {} points termine le caractère, {} points ajoutent un espace.",
+                "A silence of {} dots ends the character, {} dots add a space.",
+                num(char_gap),
+                num(word_gap)
+            ),
+            dim(),
+        ));
+        if let Some(r) = self.dec.rhythm().report() {
+            lines.push(Line::styled(
+                crate::tr!(
+                    "Ton rythme : {} ({:.0} %), environ {:.0} mots/min.",
+                    "Your rhythm: {} ({:.0}%), about {:.0} wpm.",
+                    r.grade(),
+                    r.score * 100.0,
+                    r.wpm
+                ),
+                dim(),
+            ));
+        }
+        lines
+    }
+
+    /// Fin du texte décodé, pour tenir dans `room` caractères.
+    fn free_tail(&self, room: usize) -> Span<'static> {
+        let n = self.free_text.chars().count();
+        let tail: String = self.free_text.chars().skip(n.saturating_sub(room.max(1))).collect();
+        if tail.is_empty() {
+            Span::styled("…", dim())
+        } else {
+            Span::styled(tail, bold(Color::White))
+        }
+    }
+
+    fn draw_setup(&self, f: &mut Frame, ctx: &Ctx) {
+        let area = ui::frame(
+            f,
+            t("Émission — préparation", "Sending — setup"),
+            &[
+                ("↑↓", t("choisir", "select")),
+                ("←→", t("modifier", "change")),
+                (t("Entrée", "Enter"), t("commencer", "start")),
+                (t("Échap", "Esc"), t("retour", "back")),
+            ],
+        );
+        let current = ROWS[self.sel.min(ROWS.len() - 1)];
+        let mut lines = vec![self.adapter_line(), Line::raw("")];
+        for row in ROWS {
+            let label = format!("{:<28}", row.label());
+            let value = row.value(ctx);
+            if *row == current {
+                lines.push(Line::from(vec![
+                    Span::styled(" ▶ ", bold(ui::ACCENT)),
+                    Span::styled(label, bold(ui::ACCENT)),
+                    Span::styled("◀ ", dim()),
+                    Span::styled(value, bold(Color::White)),
+                    Span::styled(" ▶", dim()),
+                ]));
+            } else {
+                lines.push(Line::from(vec![Span::raw("   "), Span::raw(label), Span::raw("  "), Span::raw(value)]));
+            }
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(current.help(), dim()));
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            t(
+                "Essai : manipule pour vérifier le son et le décodage avant de commencer.",
+                "Try it: key something to check the sound and the decoding before you start.",
+            ),
+            dim(),
+        ));
+        lines.push(self.input_line());
+        lines.push(Line::from(vec![
+            Span::styled(t("Décodé     ", "Decoded    "), dim()),
+            self.free_tail((area.width as usize).saturating_sub(12)),
+        ]));
+        lines.push(Line::raw(""));
+        lines.extend(self.help_lines(ctx, false));
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    }
+
+    fn draw_run(&self, f: &mut Frame, ctx: &Ctx) {
+        let free = self.kind == SendKind::Free;
+        let keys = if self.straight() { t("Espace . -", "Space . -") } else { ". -" };
+        let mut hints = vec![(keys, t("manipuler", "key"))];
+        if free {
+            hints.push((t("Retour arr.", "Backspace"), t("effacer", "clear")));
+            hints.push((t("Échap", "Esc"), t("retour", "back")));
+        } else {
+            hints.push(("Tab", t("écouter", "listen")));
+            hints.push((t("Entrée", "Enter"), t("passer", "skip")));
+            hints.push((t("Échap", "Esc"), t("terminer", "finish")));
+        }
+        let title = match self.kind {
+            SendKind::Chars => t("Émission — caractères", "Sending — characters"),
+            SendKind::Words => t("Émission — mots", "Sending — words"),
+            SendKind::Free => t("Émission — libre", "Sending — free"),
         };
         let area = ui::frame(f, title, &hints);
 
-        let mut lines: Vec<Line> = Vec::new();
-        if self.free {
+        let mut lines: Vec<Line> = vec![self.adapter_line(), Line::raw("")];
+        if free {
             lines.push(Line::styled(
                 t("Manipule ce que tu veux : tout est décodé ici.", "Key anything you like: it is all decoded here."),
                 dim(),
             ));
             lines.push(Line::raw(""));
             // Ne garder que la fin du texte si la place manque.
-            let room = (area.width as usize).max(1) * 4;
-            let n = self.free_text.chars().count();
-            let tail: String = self.free_text.chars().skip(n.saturating_sub(room)).collect();
-            if tail.is_empty() {
-                lines.push(Line::styled("…", dim()));
-            } else {
-                lines.push(Line::styled(tail, bold(Color::White)));
-            }
+            lines.push(Line::from(self.free_tail(area.width as usize * 4)));
+            lines.push(Line::raw(""));
+            lines.push(self.input_line());
         } else {
-            lines.push(Line::styled(t("Émets le texte affiché.", "Send the text shown."), dim()));
+            let count = ctx.cfg.send_count.max(1);
+            lines.push(Line::from(vec![
+                Span::styled(t("Émets le texte affiché.", "Send the text shown."), dim()),
+                Span::styled(
+                    crate::tr!("   Exercice {} / {count}", "   Exercise {} / {count}", (self.done + 1).min(count)),
+                    dim(),
+                ),
+            ]));
             lines.push(Line::raw(""));
             let pos = self.results.len();
             let mut top = vec![Span::styled(t("À émettre  ", "To send    "), dim())];
@@ -565,22 +1175,8 @@ impl Screen for SendMode {
             }
             lines.push(Line::from(top));
             lines.push(Line::from(bottom));
-        }
-        lines.push(Line::raw(""));
-
-        let pat = self.dec.pattern();
-        let mut input = vec![Span::styled(t("Saisie     ", "Input      "), dim())];
-        if pat.is_empty() {
-            input.push(Span::styled("—", dim()));
-        } else {
-            input.push(Span::styled(pretty(pat), bold(ui::ACCENT)));
-        }
-        if self.dec.down_since().is_some() {
-            input.push(Span::styled("  ▮", bold(ui::WARN)));
-        }
-        lines.push(Line::from(input));
-
-        if !self.free {
+            lines.push(Line::raw(""));
+            lines.push(self.input_line());
             match &self.last_miss {
                 Some(m) => {
                     let mut spans = vec![Span::styled(t("Erreur     ", "Error      "), dim())];
@@ -622,51 +1218,75 @@ impl Screen for SendMode {
             lines.push(Line::from(score));
         }
         lines.push(Line::raw(""));
-
-        let nominal = ctx.timing();
-        if self.straight() {
-            let unit = self.dec.unit().as_secs_f32();
-            lines.push(Line::styled(
-                crate::tr!(
-                    "Espace : appui court = point, appui long = trait. Ton point ≈ {:.0} ms ({:.0} mots/min, réglé à {:.0}).",
-                    "Space: short press = dot, long press = dash. Your dot ≈ {:.0} ms ({:.0} wpm, set to {:.0}).",
-                    unit * 1000.0,
-                    1.2 / unit,
-                    nominal.char_wpm
-                ),
-                dim(),
-            ));
-            lines.push(Line::styled(
-                t(
-                    "Ou deux touches :  .  j  ←  = point     -  k  →  = trait",
-                    "Or two keys:  .  j  ←  = dot     -  k  →  = dash",
-                ),
-                dim(),
-            ));
-        } else {
-            lines.push(Line::styled(
-                t(
-                    "Deux touches :  .  j  ←  = point     -  k  →  = trait",
-                    "Two keys:  .  j  ←  = dot     -  k  →  = dash",
-                ),
-                dim(),
-            ));
-            lines.push(Line::styled(
-                t(
-                    "Ton terminal ne signale pas le relâchement des touches : pas de manipulateur droit (Espace) ici.",
-                    "Your terminal does not report key releases: no straight key (Space) here.",
-                ),
-                dim(),
-            ));
-        }
-        lines.push(Line::styled(
-            t(
-                "Un silence de 3 points termine le caractère, 7 points ajoutent un espace.",
-                "A silence of 3 dots ends the character, 7 dots add a space.",
-            ),
-            dim(),
-        ));
+        lines.extend(self.help_lines(ctx, true));
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    }
+}
+
+/// Le terminal signale-t-il les relâchements de touche ?
+fn probe_releases() -> bool {
+    if cfg!(test) || !io::stdout().is_terminal() {
+        return false;
+    }
+    matches!(crossterm::terminal::supports_keyboard_enhancement(), Ok(true))
+}
+
+impl Screen for SendMode {
+    fn on_enter(&mut self, ctx: &mut Ctx) {
+        self.silence(ctx);
+        ctx.apply_audio();
+        self.rebuild(ctx);
+        if self.releases.is_none() {
+            self.releases = Some(probe_releases());
+        }
+        if self.straight() && !self.pushed && !cfg!(test) {
+            // Toutes les touches en séquences d'échappement : c'est ce qui fait
+            // apparaître Ctrl seul, donc l'adaptateur en mode clavier. Les
+            // touches alternatives gardent « . » lisible quand il demande Maj.
+            let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
+            if crossterm::execute!(io::stdout(), PushKeyboardEnhancementFlags(flags)).is_ok() {
+                self.pushed = true;
+            } else {
+                self.releases = Some(false);
+            }
+        }
+        if self.midi.is_none() && !cfg!(test) {
+            let m = Midi::start();
+            m.configure(Self::adapter_setup(ctx));
+            self.midi = Some(m);
+        }
+    }
+
+    fn on_leave(&mut self, ctx: &mut Ctx) {
+        self.silence(ctx);
+        self.pop_flags();
+        // Rend l'adaptateur comme au branchement (mode clavier, buzzer actif).
+        self.midi = None;
+        self.adapter = None;
+        self.blocked = None;
+        let _ = ctx.cfg.save();
+    }
+
+    fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Nav {
+        self.key(key, ctx, Instant::now())
+    }
+
+    fn on_key_release(&mut self, key: KeyEvent, ctx: &mut Ctx) {
+        self.release(key, ctx, Instant::now());
+    }
+
+    fn on_tick(&mut self, ctx: &mut Ctx) -> Nav {
+        self.tick(ctx, Instant::now())
+    }
+
+    fn draw(&mut self, f: &mut Frame, ctx: &Ctx) {
+        match self.phase {
+            Phase::Setup => self.draw_setup(f, ctx),
+            Phase::Run => self.draw_run(f, ctx),
+        }
     }
 }
 
@@ -847,77 +1467,322 @@ mod tests {
     }
 
     #[test]
+    fn tolerance_sets_the_silences() {
+        use crate::config::Tolerance as T;
+        assert_eq!(T::Auto.gaps(Keyer::Straight), (5.0, 10.0));
+        assert_eq!(T::Auto.gaps(Keyer::Bug), (5.0, 10.0));
+        assert_eq!(T::Auto.gaps(Keyer::IambicB), (3.0, 7.0));
+        assert_eq!(T::Strict.gaps(Keyer::Straight), (2.5, 6.0));
+        assert_eq!(T::Relaxed.gaps(Keyer::IambicA), (5.0, 10.0));
+
+        // Souple : le caractère n'est rendu qu'après 5 points, l'espace après 10.
+        let mut d = Decoder::new(DIT);
+        d.set_gaps(5.0, 10.0);
+        let mut t = Instant::now();
+        tap(&mut d, &mut t, 100, 0);
+        assert_eq!(d.poll(t + ms(450)), None);
+        assert!(matches!(d.poll(t + ms(510)), Some(Decoded::Char { ch: Some('E'), .. })));
+        assert_eq!(d.poll(t + ms(900)), None);
+        assert_eq!(d.poll(t + ms(1010)), Some(Decoded::Space));
+    }
+
+    /// Émet `n` fois « A » avec les durées données (ms), chaque caractère rendu.
+    fn send_a(d: &mut Decoder, t: &mut Instant, n: usize, dit: u64, dah: u64, gap: u64) {
+        for _ in 0..n {
+            tap(d, t, dit, gap);
+            tap(d, t, dah, 3000);
+            while d.poll(*t).is_some() {}
+        }
+    }
+
+    #[test]
+    fn rhythm_grades_regularity_not_speed() {
+        // Plus lent que le réglage mais parfaitement proportionné : A.
+        let mut d = Decoder::new(DIT);
+        let mut t = Instant::now();
+        send_a(&mut d, &mut t, 3, 150, 450, 150);
+        assert_eq!(d.rhythm().report(), None, "6 éléments : trop peu pour juger");
+        send_a(&mut d, &mut t, 1, 150, 450, 150);
+        let r = d.rhythm().report().unwrap();
+        assert_eq!(r.grade(), 'A');
+        assert!(r.score > 0.99 && r.elements > 0.99 && r.spacing.unwrap() > 0.99, "{r:?}");
+        assert!((r.wpm - 8.0).abs() < 0.1 && (r.ratio.unwrap() - 3.0).abs() < 0.01, "{r:?}");
+
+        // Traits trop courts et éléments trop espacés : mauvaise note.
+        let mut d = Decoder::new(DIT);
+        send_a(&mut d, &mut t, 4, 100, 200, 250);
+        let r = d.rhythm().report().unwrap();
+        assert_eq!(r.grade(), 'F');
+        assert!((r.ratio.unwrap() - 2.0).abs() < 0.01 && r.spacing.unwrap() < 0.1, "{r:?}");
+
+        // Les éléments tout faits (deux touches) ne sont pas mesurés.
+        let mut d = Decoder::new(DIT);
+        for i in 0..20 {
+            d.push(Elem::Dot, t + ms(200 * i));
+        }
+        d.key_down(t + ms(5000));
+        d.key_up(t + ms(5100));
+        assert_eq!(d.rhythm().report(), None);
+        assert!(d.rhythm().gaps.is_empty());
+    }
+
+    /// Écran ouvert, préparation validée : l'exercice est en cours.
+    fn running(ctx: &mut Ctx, releases: bool) -> SendMode {
+        let mut s = SendMode::with_releases(releases);
+        s.on_enter(ctx);
+        assert_eq!(s.phase, Phase::Setup);
+        s.key(k(KeyCode::Enter), ctx, Instant::now());
+        assert_eq!(s.phase, Phase::Run);
+        s
+    }
+
+    /// Émet `c` avec les deux touches.
+    fn send_char(s: &mut SendMode, ctx: &mut Ctx, c: char, t: Instant) {
+        ctx.audio.stop();
+        for sym in morse::pattern(c).unwrap().chars() {
+            s.key(k(KeyCode::Char(sym)), ctx, t);
+        }
+    }
+
+    #[test]
     fn enter_and_leave_without_terminal() {
         let mut ctx = Ctx::test();
         let mut s = SendMode::new();
         s.on_enter(&mut ctx);
-        assert!(!s.pushed && !s.straight());
-        assert_eq!(s.target.len(), 1);
-        assert!(ctx.chars().contains(&s.target[0]));
+        assert!(!s.pushed && !s.straight() && s.midi.is_none());
+        assert_eq!(s.phase, Phase::Setup);
         s.on_leave(&mut ctx);
         // Retour sur l'écran puis sortie : toujours aucun Push/Pop.
         s.on_enter(&mut ctx);
         s.on_leave(&mut ctx);
         assert!(!s.pushed);
+        // Échap depuis la préparation : retour au menu.
+        assert!(matches!(s.key(k(KeyCode::Esc), &mut ctx, Instant::now()), Nav::Back));
+    }
+
+    #[test]
+    fn setup_rows_stay_in_bounds() {
+        let mut ctx = Ctx::test();
+        let mut s = SendMode::with_releases(false);
+        s.on_enter(&mut ctx);
+        let t = Instant::now();
+        for i in 0..ROWS.len() {
+            s.key(k(KeyCode::Home), &mut ctx, t);
+            for _ in 0..i {
+                s.key(k(KeyCode::Down), &mut ctx, t);
+            }
+            assert_eq!(s.sel, i);
+            for key in [KeyCode::Right, KeyCode::Left, KeyCode::Right] {
+                for _ in 0..60 {
+                    assert!(matches!(s.key(k(key), &mut ctx, t), Nav::Stay));
+                    let c = &ctx.cfg;
+                    assert!((SEND_WPM.0..=SEND_WPM.1).contains(&c.send_wpm) && c.send_wpm.fract() == 0.0);
+                    assert!(COUNTS.contains(&c.send_count));
+                    render_to_string(&mut s, &ctx, 80, 30);
+                }
+            }
+        }
+        assert_eq!((ctx.cfg.send_wpm, ctx.cfg.send_count), (35.0, 50));
+        s.key(k(KeyCode::End), &mut ctx, t);
+        s.key(k(KeyCode::Down), &mut ctx, t);
+        assert_eq!(s.sel, 0);
+        s.key(k(KeyCode::Up), &mut ctx, t);
+        assert_eq!(s.sel, ROWS.len() - 1);
+
+        // Valeurs hors bornes venues du fichier : ramenées au premier réglage.
+        ctx.cfg.send_wpm = 500.0;
+        ctx.cfg.send_count = 7;
+        assert_eq!(Row::Wpm.value(&ctx), "35 mots/min");
+        Row::Wpm.adjust(-1, &mut ctx);
+        Row::Count.adjust(1, &mut ctx);
+        assert_eq!((ctx.cfg.send_wpm, ctx.cfg.send_count), (35.0, 20));
+        s.rebuild(&ctx);
+        assert!((s.dit - 1.2 / 35.0).abs() < 1e-6);
+
+        // « Auto » annonce ce qu'il choisit pour le manipulateur réglé.
+        ctx.cfg.send_tolerance = Tolerance::Auto;
+        ctx.cfg.keyer = Keyer::Straight;
+        assert_eq!(Row::Tolerance.value(&ctx), "Auto (souple)");
+        ctx.cfg.keyer = Keyer::IambicA;
+        assert_eq!(Row::Tolerance.value(&ctx), "Auto (standard)");
+        ctx.cfg.send_kind = SendKind::Free;
+        assert_eq!(Row::Count.value(&ctx), "—");
+    }
+
+    #[test]
+    fn setup_tries_keying_and_delays_adapter_writes() {
+        let mut ctx = Ctx::test();
+        let mut s = SendMode::with_releases(false);
+        s.on_enter(&mut ctx);
+        let t = Instant::now();
+        // Essai : ce qu'on manipule est décodé sous les réglages, sans score.
+        s.key(k(KeyCode::Char('.')), &mut ctx, t);
+        s.tick(&mut ctx, t + ms(5000));
+        assert_eq!((s.free_text.trim_end(), s.total), ("E", 0));
+        let out = render_to_string(&mut s, &ctx, 90, 34);
+        assert!(out.contains("Décodé     E") && out.contains("aucun adaptateur Vail"), "{out}");
+        s.key(k(KeyCode::Backspace), &mut ctx, t);
+        assert!(s.free_text.is_empty());
+
+        // Le type d'exercice ne concerne pas l'adaptateur.
+        s.key(k(KeyCode::Right), &mut ctx, t);
+        assert_eq!(ctx.cfg.send_kind, SendKind::Words);
+        assert!(s.setup_due.is_none());
+        // La vitesse si, mais seulement une fois le réglage stabilisé.
+        s.sel = ROWS.iter().position(|r| *r == Row::Wpm).unwrap();
+        s.key(k(KeyCode::Left), &mut ctx, t);
+        s.key(k(KeyCode::Left), &mut ctx, t + ms(300));
+        assert_eq!(ctx.cfg.send_wpm, 18.0);
+        assert!((s.dit - 1.2 / 18.0).abs() < 1e-6, "l'essai suit le réglage tout de suite");
+        s.tick(&mut ctx, t + ms(900));
+        assert!(s.setup_due.is_some(), "700 ms après le dernier changement, pas le premier");
+        s.tick(&mut ctx, t + ms(1001));
+        assert!(s.setup_due.is_none());
+        assert_eq!(
+            SendMode::adapter_setup(&ctx),
+            midi::Setup { keyer: Keyer::IambicB, dit_ms: 1200.0 / 18.0, buzzer: false, freq: ctx.cfg.freq }
+        );
     }
 
     #[test]
     fn two_key_exercise_scores_and_finishes() {
         let mut ctx = Ctx::test();
-        let mut s = SendMode::with_releases(false);
-        s.on_enter(&mut ctx);
+        let mut s = running(&mut ctx, false);
         let t = Instant::now();
+        assert_eq!(s.target.len(), 1);
+        assert!(ctx.chars().contains(&s.target[0]));
 
-        // Échap sans rien avoir émis : simple retour.
-        assert!(matches!(s.key(k(KeyCode::Esc), &mut ctx, t), Nav::Back));
+        // Échap sans rien avoir émis : retour à la préparation, sans bilan.
+        assert!(matches!(s.key(k(KeyCode::Esc), &mut ctx, t), Nav::Stay));
+        assert_eq!(s.phase, Phase::Setup);
+        s.key(k(KeyCode::Enter), &mut ctx, t);
 
         s.target = vec!['A', 'N'];
         s.key(k(KeyCode::Char('.')), &mut ctx, t);
         s.key(k(KeyCode::Right), &mut ctx, t);
         assert_eq!(s.dec.pattern(), ".-");
-        // Espace n'est pas un manipulateur sans relâchements.
+        // Espace et Ctrl ne sont pas des manipulateurs sans relâchements.
         s.key(k(KeyCode::Char(' ')), &mut ctx, t);
-        assert!(s.dec.down_since().is_none());
+        s.key(k(KeyCode::Modifier(ModifierKeyCode::LeftControl)), &mut ctx, t);
+        assert!(s.dec.down_since().is_none() && s.held == 0);
         s.tick(&mut ctx, t + ms(5000));
         assert_eq!(s.results, vec![('A', true)]);
+        assert_eq!(s.done, 0);
 
         // Mauvais caractère : « E » au lieu de « N ».
         let t = t + ms(6000);
         s.key(k(KeyCode::Char('j')), &mut ctx, t);
         s.tick(&mut ctx, t + ms(5000));
-        assert_eq!((s.total, s.correct), (2, 1));
+        assert_eq!((s.total, s.correct, s.done), (2, 1, 1));
         assert_eq!(s.misses, vec![('N', 1)]);
         let out = render_to_string(&mut s, &ctx, 80, 24);
         assert!(out.contains("attendu N") && out.contains("reçu E"), "{out}");
 
         // La cible suivante arrive après la pause.
-        s.tick(&mut ctx, t + ms(9000));
+        assert!(matches!(s.tick(&mut ctx, t + ms(9000)), Nav::Stay));
         assert!(s.results.is_empty() && !s.target.is_empty());
+        let out = render_to_string(&mut s, &ctx, 80, 24);
+        assert!(out.contains("Exercice 2 / 20"), "{out}");
 
         let nav = s.key(k(KeyCode::Esc), &mut ctx, t + ms(10_000));
         assert!(matches!(nav, Nav::Replace(_)));
         let last = ctx.stats.sessions.last().unwrap();
         assert_eq!((last.mode.as_str(), last.total, last.correct), ("Émission", 2, 1));
+        assert_eq!(last.char_wpm, 20.0);
         assert!(ctx.stats.chars.is_empty(), "l'émission ne touche pas aux stats de réception");
         assert_eq!(ctx.stats.unlocked(ctx.cfg.track), ctx.cfg.track.initial());
     }
 
     #[test]
+    fn session_ends_after_the_chosen_number_of_exercises() {
+        let mut ctx = Ctx::test();
+        ctx.cfg.send_count = 10;
+        let mut s = running(&mut ctx, false);
+        let mut t = Instant::now();
+        let mut nav = Nav::Stay;
+        for i in 0..10 {
+            assert!(matches!(nav, Nav::Stay), "fin prématurée à l'exercice {i}");
+            let c = s.target[0];
+            send_char(&mut s, &mut ctx, c, t);
+            t += ms(5000);
+            assert!(matches!(s.tick(&mut ctx, t), Nav::Stay));
+            assert_eq!(s.done, i + 1);
+            // Passer une cible ne compte pas comme un exercice.
+            if i == 3 {
+                s.key(k(KeyCode::Enter), &mut ctx, t);
+                assert_eq!(s.done, 4);
+                let c = s.target[0];
+                send_char(&mut s, &mut ctx, c, t);
+                t += ms(5000);
+                s.tick(&mut ctx, t);
+                assert_eq!(s.done, 5);
+                s.done = 4;
+                s.total -= 1;
+                s.correct -= 1;
+            }
+            t += ms(5000);
+            nav = s.tick(&mut ctx, t);
+        }
+        assert!(matches!(nav, Nav::Replace(_)));
+        let last = ctx.stats.sessions.last().unwrap();
+        assert_eq!((last.total, last.correct), (10, 10));
+    }
+
+    #[test]
+    fn words_when_enough_letters_groups_otherwise() {
+        let mut ctx = Ctx::test();
+        ctx.cfg.send_kind = SendKind::Words;
+        // Deux lettres connues : pas assez de mots, donc des groupes.
+        let mut s = running(&mut ctx, false);
+        assert!(s.words.len() < MIN_WORDS);
+        for _ in 0..20 {
+            assert!((2..=4).contains(&s.target.len()));
+            assert!(s.target.iter().all(|c| ctx.chars().contains(c)));
+            s.key(k(KeyCode::Enter), &mut ctx, Instant::now());
+        }
+        // Tout l'alphabet : de vrais mots de la liste.
+        let track = ctx.cfg.track;
+        ctx.stats.set_unlocked(track, track.order().len());
+        let mut s = running(&mut ctx, false);
+        assert!(s.words.len() > 100);
+        for _ in 0..20 {
+            let word: String = s.target.iter().collect();
+            assert!(s.words.contains(&word.as_str()) && (2..=7).contains(&word.len()), "{word}");
+            s.key(k(KeyCode::Enter), &mut ctx, Instant::now());
+        }
+        // Un mot entier se note caractère par caractère.
+        s.target = "TE".chars().collect();
+        let t = Instant::now();
+        send_char(&mut s, &mut ctx, 'T', t);
+        s.tick(&mut ctx, t + ms(5000));
+        send_char(&mut s, &mut ctx, 'E', t + ms(5000));
+        s.tick(&mut ctx, t + ms(10_000));
+        assert_eq!((s.results.clone(), s.done), (vec![('T', true), ('E', true)], 1));
+        let out = render_to_string(&mut s, &ctx, 80, 24);
+        assert!(out.contains("Émission — mots"), "{out}");
+        // Écouter la cible ne change rien à l'exercice.
+        s.key(k(KeyCode::Tab), &mut ctx, t);
+        assert!(!ctx.audio.is_idle());
+        assert_eq!(s.target, vec!['T', 'E']);
+    }
+
+    #[test]
     fn straight_key_with_releases() {
         let mut ctx = Ctx::test();
-        let mut s = SendMode::with_releases(true);
-        s.on_enter(&mut ctx);
+        let mut s = running(&mut ctx, true);
         assert!(!s.pushed, "aucune séquence n'est écrite pendant les tests");
         s.target = vec!['N'];
-        let dit = Duration::from_secs_f32(ctx.timing().dit());
+        let dit = Duration::from_secs_f32(s.dit);
         let mut t = Instant::now();
         let space = k(KeyCode::Char(' '));
 
         s.key(space, &mut ctx, t);
+        assert!(ctx.audio.key_is_down());
         // Répétition clavier reçue comme un appui : ignorée.
         s.key(space, &mut ctx, t + dit);
         t += dit * 3;
         s.release(space, &mut ctx, t);
+        assert!(!ctx.audio.key_is_down());
         t += dit;
         s.key(space, &mut ctx, t);
         t += dit;
@@ -930,15 +1795,135 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_keys_work_as_a_straight_key() {
+        // Ce qu'envoie l'adaptateur resté en mode clavier : Ctrl gauche cadencé.
+        let mut ctx = Ctx::test();
+        let mut s = running(&mut ctx, true);
+        s.target = vec!['A'];
+        let dit = Duration::from_secs_f32(s.dit);
+        let t = Instant::now();
+        let left = k(KeyCode::Modifier(ModifierKeyCode::LeftControl));
+        let right = k(KeyCode::Modifier(ModifierKeyCode::RightControl));
+        s.key(left, &mut ctx, t);
+        s.release(left, &mut ctx, t + dit);
+        // Les deux Ctrl se chevauchent : un seul appui, relâché avec le dernier.
+        s.key(right, &mut ctx, t + dit * 2);
+        s.key(left, &mut ctx, t + dit * 3);
+        s.release(right, &mut ctx, t + dit * 4);
+        assert!(s.dec.down_since().is_some() && ctx.audio.key_is_down());
+        s.release(left, &mut ctx, t + dit * 5);
+        assert!(!ctx.audio.key_is_down());
+        assert_eq!(s.dec.pattern(), ".-");
+        s.tick(&mut ctx, t + dit * 9);
+        assert_eq!(s.results, vec![('A', true)]);
+
+        // Retour sonore sur le buzzer de l'adaptateur : l'ordinateur se tait
+        // pour Ctrl, mais pas pour Espace.
+        ctx.cfg.sidetone = Sidetone::Adapter;
+        s.key(left, &mut ctx, t + dit * 20);
+        assert!(s.dec.down_since().is_some() && !ctx.audio.key_is_down());
+        s.release(left, &mut ctx, t + dit * 21);
+        s.key(k(KeyCode::Char(' ')), &mut ctx, t + dit * 30);
+        assert!(ctx.audio.key_is_down());
+        s.release(k(KeyCode::Char(' ')), &mut ctx, t + dit * 31);
+    }
+
+    #[test]
+    fn adapter_keying_arrives_over_midi() {
+        let mut ctx = Ctx::test();
+        let mut s = running(&mut ctx, false);
+        s.target = vec!['N'];
+        let dit = Duration::from_secs_f32(s.dit);
+        let t = Instant::now();
+        let note0 = |down, at| midi::Event::Key { note: 0, down, at };
+
+        s.midi_event(midi::Event::Up("TRRS Trinkey M0".into()), &ctx, t);
+        let out = render_to_string(&mut s, &ctx, 80, 24);
+        assert!(out.contains("● TRRS Trinkey M0") && out.contains("relié en MIDI"), "{out}");
+
+        // « N » : les instants viennent de l'adaptateur, même si l'interface
+        // ne traite les quatre événements qu'ensuite, d'un coup.
+        let late = t + dit * 6;
+        s.midi_event(note0(true, t), &ctx, late);
+        assert!(ctx.audio.key_is_down());
+        s.midi_event(note0(false, t + dit * 3), &ctx, late);
+        s.midi_event(note0(true, t + dit * 4), &ctx, late);
+        s.midi_event(note0(false, t + dit * 5), &ctx, late);
+        assert_eq!(s.dec.pattern(), "-.");
+        assert!(!ctx.audio.key_is_down());
+        s.tick(&mut ctx, t + dit * 7);
+        assert!(s.results.is_empty(), "2 points de silence : le caractère n'est pas fini");
+        s.tick(&mut ctx, t + dit * 9);
+        assert_eq!(s.results, vec![('N', true)]);
+
+        // Palettes brutes (notes 1 et 2) : un élément par appui.
+        s.dec.reset();
+        ctx.audio.stop();
+        s.midi_event(midi::Event::Key { note: 1, down: true, at: late }, &ctx, late);
+        s.midi_event(midi::Event::Key { note: 1, down: false, at: late }, &ctx, late);
+        s.midi_event(midi::Event::Key { note: 2, down: true, at: late }, &ctx, late);
+        assert_eq!(s.dec.pattern(), ".-");
+
+        // Buzzer de l'adaptateur : l'ordinateur ne double pas le son.
+        ctx.cfg.sidetone = Sidetone::Adapter;
+        s.dec.reset();
+        s.midi_event(note0(true, late), &ctx, late);
+        assert!(s.dec.down_since().is_some() && !ctx.audio.key_is_down());
+        // Port pris par un autre logiciel : signalé, puis oublié dès qu'il s'ouvre.
+        s.midi_event(midi::Event::Blocked("QT Py M0".into()), &ctx, late);
+        assert!(s.adapter.is_some());
+        // Débranché en plein appui : l'appui est abandonné, l'état affiché suit.
+        s.midi_event(midi::Event::Down, &ctx, late + dit);
+        assert!(s.held == 0 && s.adapter.is_none());
+        let out = render_to_string(&mut s, &ctx, 80, 24);
+        assert!(out.contains("QT Py M0 : port MIDI occupé"), "{out}");
+        s.midi_event(midi::Event::Up("QT Py M0".into()), &ctx, late);
+        assert!(s.blocked.is_none());
+        s.midi_event(midi::Event::Down, &ctx, late);
+        let out = render_to_string(&mut s, &ctx, 80, 24);
+        assert!(out.contains("aucun adaptateur Vail"), "{out}");
+    }
+
+    #[test]
+    fn summary_reports_the_rhythm() {
+        let mut ctx = Ctx::test();
+        let mut s = running(&mut ctx, true);
+        let dit = Duration::from_secs_f32(s.dit);
+        let mut t = Instant::now();
+        let space = k(KeyCode::Char(' '));
+        // Quatre « A » manipulés à la main, parfaitement cadencés.
+        for _ in 0..4 {
+            s.target = vec!['A'];
+            s.results.clear();
+            for held in [1, 3] {
+                s.key(space, &mut ctx, t);
+                t += dit * held;
+                s.release(space, &mut ctx, t);
+                t += dit;
+            }
+            t += dit * 4;
+            s.tick(&mut ctx, t);
+        }
+        assert_eq!((s.total, s.correct), (4, 4));
+        let out = render_to_string(&mut s, &ctx, 100, 30);
+        assert!(out.contains("Ton rythme : A"), "{out}");
+        let Nav::Replace(mut results) = s.key(k(KeyCode::Esc), &mut ctx, t) else {
+            panic!("bilan attendu");
+        };
+        let out = render_to_string(results.as_mut(), &ctx, 100, 30);
+        assert!(out.contains("Rythme      A (100 %) : éléments 100 %, silences 100 %"), "{out}");
+        assert!(out.contains("Émission    ≈ 20 mots/min, trait/point 3"), "{out}");
+    }
+
+    #[test]
     fn stuck_key_is_released() {
         let mut ctx = Ctx::test();
-        let mut s = SendMode::with_releases(true);
-        s.on_enter(&mut ctx);
+        let mut s = running(&mut ctx, true);
         let t = Instant::now();
         let space = k(KeyCode::Char(' '));
         s.key(space, &mut ctx, t);
         s.tick(&mut ctx, t + ms(2500));
-        assert!(s.dec.down_since().is_none() && s.muted);
+        assert!(s.dec.down_since().is_none() && s.muted && !ctx.audio.key_is_down());
         assert_eq!(s.dec.pattern(), "");
         // Les répétitions qui suivent restent ignorées...
         s.key(space, &mut ctx, t + ms(2530));
@@ -947,16 +1932,24 @@ mod tests {
         s.release(space, &mut ctx, t + ms(2600));
         s.key(space, &mut ctx, t + ms(2700));
         assert!(s.dec.down_since().is_some());
+        s.release(space, &mut ctx, t + ms(2760));
+
+        // Un appui de l'adaptateur jamais relâché est coupé de la même façon,
+        // sans rendre Espace muet.
+        s.dec.reset();
+        s.midi_event(midi::Event::Key { note: 0, down: true, at: t + ms(3000) }, &ctx, t + ms(3000));
+        s.tick(&mut ctx, t + ms(5500));
+        assert!(s.dec.down_since().is_none() && !s.muted && s.held == 0);
+        assert_eq!(s.dec.pattern(), "");
     }
 
     #[test]
     fn free_mode_decodes_everything() {
         let mut ctx = Ctx::test();
-        let mut s = SendMode::with_releases(false);
-        s.on_enter(&mut ctx);
+        ctx.cfg.send_kind = SendKind::Free;
+        let mut s = running(&mut ctx, false);
+        assert!(s.target.is_empty());
         let mut t = Instant::now();
-        s.key(k(KeyCode::Tab), &mut ctx, t);
-        assert!(s.free);
         // « T », espace, puis un motif inconnu.
         s.key(k(KeyCode::Char('-')), &mut ctx, t);
         t += ms(5000);
@@ -971,25 +1964,17 @@ mod tests {
         assert_eq!(s.free_text.trim_end(), "T ?");
         assert_eq!(s.total, 0);
         let out = render_to_string(&mut s, &ctx, 80, 24);
-        assert!(out.contains("T ?") && out.contains("mode libre"), "{out}");
+        assert!(out.contains("T ?") && out.contains("Émission — libre"), "{out}");
+        // Ni cible à passer ni à écouter.
+        s.key(k(KeyCode::Enter), &mut ctx, t);
+        s.key(k(KeyCode::Tab), &mut ctx, t);
+        assert!(s.target.is_empty());
         s.key(k(KeyCode::Backspace), &mut ctx, t);
         assert!(s.free_text.is_empty());
-        s.key(k(KeyCode::Tab), &mut ctx, t);
-        assert!(!s.free);
+        // Échap : retour à la préparation, puis au menu.
+        assert!(matches!(s.key(k(KeyCode::Esc), &mut ctx, t), Nav::Stay));
+        assert_eq!(s.phase, Phase::Setup);
         assert!(matches!(s.key(k(KeyCode::Esc), &mut ctx, t), Nav::Back));
-    }
-
-    #[test]
-    fn groups_after_first_rounds() {
-        let mut ctx = Ctx::test();
-        let mut s = SendMode::with_releases(false);
-        s.on_enter(&mut ctx);
-        for _ in 0..SINGLE_ROUNDS - 1 {
-            assert_eq!(s.target.len(), 1);
-            s.key(k(KeyCode::Enter), &mut ctx, Instant::now());
-        }
-        s.key(k(KeyCode::Enter), &mut ctx, Instant::now());
-        assert!((2..=4).contains(&s.target.len()));
     }
 
     #[test]
@@ -997,22 +1982,50 @@ mod tests {
         use crate::config::Lang;
         let mut ctx = Ctx::test();
         crate::i18n::set(Lang::En);
-        let french = ["Émission", "émettre", "Décodé", "Saisie", "Justes", "Échap", "Entrée", "touches", "terminer", "mots/min"];
+        let french = [
+            "Émission", "émettre", "Décodé", "Saisie", "Justes", "Échap", "Entrée", "Clavier", "terminer",
+            "mots/min", "Adaptateur", "adaptateur", "Exercice", "Vitesse", "Tolérance", "choisir", "points",
+            "Manipulateur", "Essai", "Rythme",
+        ];
+        let absent = |out: &str, more: &[&str]| {
+            for fr in french.iter().chain(more) {
+                assert!(!out.contains(fr), "{fr} présent :\n{out}");
+            }
+        };
 
-        // Exercice, deux touches, avec une erreur affichée.
+        // Préparation : chaque ligne, avec son aide.
         let mut s = SendMode::with_releases(false);
         s.on_enter(&mut ctx);
         let t0 = Instant::now();
+        for i in 0..ROWS.len() {
+            s.sel = i;
+            let out = render_to_string(&mut s, &ctx, 100, 36);
+            for en in ["Sending — setup", "Exercise", "Target speed", "20 wpm", "Keyer (adapter)", "Iambic B",
+                       "Decoder tolerance", "Auto (standard)", "Sidetone (adapter)", "Computer", "Try it",
+                       "no Vail adapter detected", "start", "Keyboard:"] {
+                assert!(out.contains(en), "{en} absent :\n{out}");
+            }
+            absent(&out, &[]);
+        }
+        for keyer in Keyer::ALL {
+            ctx.cfg.keyer = keyer;
+            absent(&Row::Keyer.value(&ctx), &["droit", "électronique", "Iambique", "unique"]);
+        }
+        ctx.cfg.keyer = Keyer::IambicB;
+
+        // Exercice, deux touches, avec une erreur affichée.
+        s.key(k(KeyCode::Enter), &mut ctx, t0);
         s.target = vec!['N'];
         s.key(k(KeyCode::Char('.')), &mut ctx, t0);
         s.tick(&mut ctx, t0 + ms(5000));
+        s.midi_event(midi::Event::Up("QT Py M0".into()), &ctx, t0);
         let out = render_to_string(&mut s, &ctx, 80, 24);
-        for en in ["Sending — exercise", "To send", "Decoded", "Input", "got E", "expected N", "Correct  0 / 1", "Two keys", "Esc", "skip"] {
+        for en in ["Sending — characters", "To send", "Decoded", "Input", "got E", "expected N", "Correct  0 / 1",
+                   "Keyboard:", "Esc", "skip", "listen", "Exercise 2 / 20", "connected over MIDI",
+                   "3 dots ends the character"] {
             assert!(out.contains(en), "{en} absent :\n{out}");
         }
-        for fr in french {
-            assert!(!out.contains(fr), "{fr} présent :\n{out}");
-        }
+        absent(&out, &[]);
         render_to_string(&mut s, &ctx, 20, 6);
 
         // Le nom du mode et les notes du bilan suivent la langue.
@@ -1020,43 +2033,58 @@ mod tests {
         assert!(matches!(nav, Nav::Replace(_)));
         assert_eq!(ctx.stats.sessions.last().unwrap().mode, "Sending");
 
-        // Mode libre, manipulateur droit.
-        let mut s = SendMode::with_releases(true);
-        s.on_enter(&mut ctx);
-        s.key(k(KeyCode::Tab), &mut ctx, t0);
+        // Mode libre, manipulateur droit, tolérance stricte.
+        ctx.cfg.send_kind = SendKind::Free;
+        ctx.cfg.send_tolerance = Tolerance::Strict;
+        let mut s = running(&mut ctx, true);
+        let dit = Duration::from_secs_f32(s.dit);
+        let mut t = t0;
+        for _ in 0..8 {
+            s.key(k(KeyCode::Char(' ')), &mut ctx, t);
+            s.release(k(KeyCode::Char(' ')), &mut ctx, t + dit);
+            t += dit * 2;
+        }
         let out = render_to_string(&mut s, &ctx, 80, 24);
-        for en in ["Sending — free mode", "Space . -", "Backspace", "short press = dot", "wpm", "Or two keys"] {
+        for en in ["Sending — free", "Space . -", "Backspace", "short press = dot", "Space or Ctrl held",
+                   "2.5 dots ends the character", "Your rhythm: A (100%), about 20 wpm."] {
             assert!(out.contains(en), "{en} absent :\n{out}");
         }
-        for fr in french.iter().chain(&["Espace", "mode libre"]) {
-            assert!(!out.contains(fr), "{fr} présent :\n{out}");
-        }
+        absent(&out, &["Espace", "libre"]);
         render_to_string(&mut s, &ctx, 20, 6);
         render_to_string(&mut s, &ctx, 1, 1);
         crate::i18n::set(Lang::Fr);
+        // En français la virgule décimale.
+        let out = render_to_string(&mut s, &ctx, 80, 24);
+        assert!(out.contains("silence de 2,5 points"), "{out}");
     }
 
     #[test]
     fn renders_at_any_size() {
         let mut ctx = Ctx::test();
         for releases in [false, true] {
-            let mut s = SendMode::with_releases(releases);
-            // Avant on_enter (pas de cible) puis après, dans les deux modes.
-            for (w, h) in [(80, 24), (20, 6), (1, 1)] {
-                render_to_string(&mut s, &ctx, w, h);
-            }
-            s.on_enter(&mut ctx);
-            for _ in 0..2 {
-                for (w, h) in [(80, 24), (20, 6), (1, 1), (200, 60)] {
-                    render_to_string(&mut s, &ctx, w, h);
+            for kind in [SendKind::Chars, SendKind::Words, SendKind::Free] {
+                ctx.cfg.send_kind = kind;
+                let mut s = SendMode::with_releases(releases);
+                // Avant on_enter, en préparation, puis en exercice.
+                for step in 0..3 {
+                    for (w, h) in [(80, 24), (20, 6), (1, 1), (200, 60)] {
+                        render_to_string(&mut s, &ctx, w, h);
+                    }
+                    match step {
+                        0 => s.on_enter(&mut ctx),
+                        _ => drop(s.key(k(KeyCode::Enter), &mut ctx, Instant::now())),
+                    }
                 }
-                s.key(k(KeyCode::Tab), &mut ctx, Instant::now());
+                s.on_leave(&mut ctx);
             }
-            s.on_leave(&mut ctx);
         }
+        ctx.cfg.send_kind = SendKind::Chars;
         let mut s = SendMode::with_releases(false);
         s.on_enter(&mut ctx);
+        let out = render_to_string(&mut s, &ctx, 80, 30);
+        assert!(out.contains("Émission — préparation") && out.contains("Vitesse visée"), "{out}");
+        let mut s = running(&mut ctx, false);
         let out = render_to_string(&mut s, &ctx, 80, 24);
-        assert!(out.contains("Émission") && out.contains("À émettre"), "{out}");
+        assert!(out.contains("Émission — caractères") && out.contains("À émettre"), "{out}");
     }
 }
