@@ -1,11 +1,15 @@
 //! Radio : indicatifs, abréviations et codes Q, échange complet simulé.
 //!
 //! Un sous-menu ouvre soit l'écran de `words.rs` (indicatifs, abréviations),
-//! soit l'écran `Qso` défini ici (copie libre d'un échange).
+//! soit l'écran `Qso` défini ici (copie libre d'un échange), soit le contact
+//! en direct de `live.rs` (on manipule sa moitié de l'échange), soit le
+//! lexique de `glossary.rs` (référence, toujours disponible).
 
 use crate::app::{Ctx, Nav, Screen, Summary};
 use crate::audio::PlaySpan;
 use crate::i18n::t;
+use crate::modes::glossary::Glossary;
+use crate::modes::live::Live;
 use crate::modes::words::{align, diff_spans, Kind, Tally, Words};
 use crate::ui::{self, bold, dim};
 use crate::{data, morse};
@@ -24,9 +28,12 @@ enum Topic {
     Callsigns,
     Abbreviations,
     Qso,
+    Live,
+    Glossary,
 }
 
-const TOPICS: [Topic; 3] = [Topic::Callsigns, Topic::Abbreviations, Topic::Qso];
+const TOPICS: [Topic; 5] =
+    [Topic::Callsigns, Topic::Abbreviations, Topic::Qso, Topic::Live, Topic::Glossary];
 
 impl Topic {
     fn label(self) -> &'static str {
@@ -34,6 +41,8 @@ impl Topic {
             Topic::Callsigns => t("Indicatifs", "Callsigns"),
             Topic::Abbreviations => t("Abréviations et codes Q", "Abbreviations and Q codes"),
             Topic::Qso => t("Échange complet", "Full contact"),
+            Topic::Live => t("Contact en direct", "Live contact"),
+            Topic::Glossary => t("Lexique", "Glossary"),
         }
     }
 
@@ -51,6 +60,14 @@ impl Topic {
                 "Un contact simulé, à copier transmission par transmission.",
                 "A simulated contact, to copy one transmission at a time.",
             ),
+            Topic::Live => t(
+                "Tu manipules ta moitié de l'échange, un correspondant te répond en Morse.",
+                "You key your half of the contact, a partner answers you in Morse.",
+            ),
+            Topic::Glossary => t(
+                "Toutes les abréviations et codes Q : chercher, lire, écouter.",
+                "Every abbreviation and Q code: search, read, listen.",
+            ),
         }
     }
 }
@@ -67,6 +84,8 @@ fn required(topic: Topic) -> Vec<char> {
             data::abbreviations().iter().flat_map(|(code, _)| code.chars()).collect()
         }
         Topic::Qso => alnum().chain(['=']).collect(),
+        Topic::Live => alnum().chain(['=', '?']).collect(),
+        Topic::Glossary => Vec::new(),
     };
     v.sort();
     v.dedup();
@@ -87,7 +106,9 @@ fn ready(topic: Topic, allowed: &[char]) -> bool {
                 .count();
             n >= 8
         }
-        Topic::Qso => required(topic).iter().all(|c| allowed.contains(c)),
+        Topic::Qso | Topic::Live => required(topic).iter().all(|c| allowed.contains(c)),
+        // Une référence, pas un exercice : rien à débloquer.
+        Topic::Glossary => true,
     }
 }
 
@@ -112,11 +133,13 @@ impl Radio {
         Radio { sel: 0, gate: None }
     }
 
-    fn open(&self, force: bool) -> Nav {
+    fn open(&self, force: bool, ctx: &mut Ctx) -> Nav {
         let screen: Box<dyn Screen> = match TOPICS[self.sel] {
             Topic::Callsigns => Box::new(Words::with(Kind::Callsigns, force)),
             Topic::Abbreviations => Box::new(Words::with(Kind::Abbreviations, force)),
             Topic::Qso => Box::new(Qso::new(force)),
+            Topic::Live => Box::new(Live::new(ctx)),
+            Topic::Glossary => Box::new(Glossary::new()),
         };
         Nav::Push(screen)
     }
@@ -132,7 +155,7 @@ impl Screen for Radio {
             match key.code {
                 KeyCode::Enter => {
                     self.gate = None;
-                    return self.open(true);
+                    return self.open(true, ctx);
                 }
                 KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('q') => self.gate = None,
                 _ => {}
@@ -147,7 +170,7 @@ impl Screen for Radio {
                 let topic = TOPICS[self.sel];
                 let allowed = ctx.chars();
                 if ready(topic, &allowed) {
-                    return self.open(false);
+                    return self.open(false, ctx);
                 }
                 self.gate = Some(missing(topic, &allowed, &ctx.cfg.track.order()));
             }
@@ -225,7 +248,7 @@ impl Screen for Radio {
         if ui::mobile() {
             // Liste tactile : une large ligne par sujet.
             let area = ui::frame(f, "Radio", &[(t("Échap", "Esc"), t("retour", "back"))]);
-            let head = Paragraph::new(Line::styled(t("Que veux-tu copier ?", "What do you want to copy?"), dim()));
+            let head = Paragraph::new(Line::styled(t("Que veux-tu travailler ?", "What do you want to work on?"), dim()));
             f.render_widget(head, Rect { height: area.height.min(1), ..area });
             for (i, item) in TOPICS.iter().enumerate() {
                 // Carte de trois rangées (nom, deux lignes de description), une de marge.
@@ -256,7 +279,7 @@ impl Screen for Radio {
                 (t("Échap", "Esc"), t("retour", "back")),
             ],
         );
-        let mut lines = vec![Line::styled(t("Que veux-tu copier ?", "What do you want to copy?"), dim()), Line::raw("")];
+        let mut lines = vec![Line::styled(t("Que veux-tu travailler ?", "What do you want to work on?"), dim()), Line::raw("")];
         for (i, item) in TOPICS.iter().enumerate() {
             let mut spans = vec![if i == self.sel {
                 Span::styled(format!(" ▶ {}", item.label()), bold(ui::ACCENT))
@@ -635,12 +658,15 @@ mod tests {
         let two = lessons.chars(2);
         let letters = lessons.chars(26);
         let all = lessons.chars(41);
-        for t in TOPICS {
+        for t in TOPICS.into_iter().filter(|t| *t != Topic::Glossary) {
             assert!(!ready(t, &two), "{t:?}");
             assert!(ready(t, &all), "{t:?}");
             assert!(!missing(t, &two, &lessons.order()).is_empty());
             assert!(missing(t, &all, &lessons.order()).is_empty());
         }
+        // Le lexique se consulte dès le premier jour.
+        assert!(ready(Topic::Glossary, &[]));
+        assert!(missing(Topic::Glossary, &[], &lessons.order()).is_empty());
         // L'alphabet suffit aux abréviations, pas aux indicatifs ni aux échanges.
         assert!(ready(Topic::Abbreviations, &letters));
         assert!(!ready(Topic::Callsigns, &letters));
@@ -659,14 +685,15 @@ mod tests {
         r.on_enter(&mut ctx);
         let s = render_to_string(&mut r, &ctx, 80, 24);
         assert!(s.contains("Indicatifs") && s.contains("Abréviations et codes Q") && s.contains("Échange complet"));
-        assert!(!s.contains("à débloquer"));
+        assert!(s.contains("Contact en direct") && s.contains("Lexique") && !s.contains("à débloquer"));
         assert_eq!(r.sel, 0);
         r.on_key(key(KeyCode::Up), &mut ctx);
-        assert_eq!(r.sel, 2);
+        assert_eq!(r.sel, 4);
+        assert!(render_to_string(&mut r, &ctx, 80, 24).contains("chercher, lire, écouter"));
         r.on_key(key(KeyCode::Down), &mut ctx);
         r.on_key(key(KeyCode::Down), &mut ctx);
         assert_eq!(r.sel, 1);
-        for sel in 0..3 {
+        for sel in 0..TOPICS.len() {
             r.sel = sel;
             assert!(matches!(r.on_key(key(KeyCode::Enter), &mut ctx), Nav::Push(_)));
             assert!(r.gate.is_none());
@@ -680,7 +707,7 @@ mod tests {
         let mut r = Radio::new();
         r.on_enter(&mut ctx);
         assert!(render_to_string(&mut r, &ctx, 80, 24).contains("à débloquer"));
-        for sel in 0..3 {
+        for sel in 0..4 {
             r.sel = sel;
             assert!(matches!(r.on_key(key(KeyCode::Enter), &mut ctx), Nav::Stay));
             assert!(r.gate.is_some());
@@ -697,6 +724,10 @@ mod tests {
             assert!(matches!(r.on_key(key(KeyCode::Enter), &mut ctx), Nav::Push(_)));
             assert!(r.gate.is_none());
         }
+        // Le lexique, lui, s'ouvre sans rien avoir débloqué.
+        r.sel = 4;
+        assert!(matches!(r.on_key(key(KeyCode::Enter), &mut ctx), Nav::Push(_)));
+        assert!(r.gate.is_none());
     }
 
     #[test]
@@ -824,8 +855,9 @@ mod tests {
         let mut r = Radio::new();
         r.on_enter(&mut ctx);
         let s = render_to_string(&mut r, &ctx, 80, 24);
-        assert!(s.contains("What do you want to copy?") && s.contains("▶ Callsigns"), "{s}");
+        assert!(s.contains("What do you want to work on?") && s.contains("▶ Callsigns"), "{s}");
         assert!(s.contains("Abbreviations and Q codes") && s.contains("Full contact"), "{s}");
+        assert!(s.contains("Glossary") && !s.contains("Lexique"), "{s}");
         assert!(s.contains("Station callsigns, to copy one at a time."), "{s}");
         assert!(s.contains("select") && s.contains("Esc") && !s.contains("to unlock"), "{s}");
         for fr in ["Indicatifs", "Échange", "Que veux-tu", "choisir", "lancer", "retour", "Entrée"] {

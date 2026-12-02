@@ -422,6 +422,8 @@ mod tests {
             Box::new(ui::stats_screen::StatsScreen::new()),
             Box::new(ui::settings::Settings::new()),
             Box::new(ui::update_screen::UpdateScreen::new(release())),
+            Box::new(modes::glossary::Glossary::new()),
+            Box::new(modes::live::Live::new(&mut Ctx::test())),
         ]
     }
 
@@ -451,6 +453,96 @@ mod tests {
             tap(&mut shell, Tap::Key(KeyCode::Esc));
             assert!(frame(&mut shell, &mut term).contains("↑ tita 9.9.9 disponible"));
         }
+        ui::touch::set_mobile(false);
+    }
+
+    #[test]
+    fn the_glossary_is_searched_and_browsed_by_touch() {
+        ui::touch::set_mobile(true);
+        let mut shell = Shell::new(Ctx::test(), Box::new(modes::glossary::Glossary::new()));
+        let mut term = Terminal::new(TestBackend::new(40, 41)).unwrap();
+        let s = frame(&mut shell, &mut term);
+        assert!(s.contains("lexique") && s.contains("écouter"), "{s}");
+        // Le clavier tactile sert à chercher : Q, R, Z donnent le code QRZ.
+        for c in ['Q', 'R', 'Z'] {
+            tap(&mut shell, Tap::Key(KeyCode::Char(c)));
+            frame(&mut shell, &mut term);
+        }
+        let s = frame(&mut shell, &mut term);
+        assert!(s.contains("QRZ▏") && s.contains("▶ QRZ"), "{s}");
+        // La flèche de retour efface d'abord la recherche, puis quitte.
+        tap(&mut shell, Tap::Key(KeyCode::Esc));
+        assert!(shell.running() && !frame(&mut shell, &mut term).contains("QRZ▏"));
+        // Toucher une ligne la sélectionne.
+        let entry = ui::touch::zones().into_iter().filter(|z| matches!(z.tap, Some(Tap::Item(_)))).nth(3).unwrap();
+        shell.touch_down(1, entry.rect.x + 5, entry.rect.y);
+        shell.touch_up(1);
+        let s = frame(&mut shell, &mut term);
+        let row = s.lines().nth(entry.rect.y as usize).unwrap();
+        assert!(row.contains('▶'), "{row}");
+        ui::touch::set_mobile(false);
+    }
+
+    #[test]
+    fn a_live_contact_is_keyed_with_the_touch_pads() {
+        ui::touch::set_mobile(true);
+        let mut ctx = Ctx::test();
+        // Même avec une clé, pas de correspondant IA sur mobile.
+        ctx.cfg.ai_key = "sk-ant-test".into();
+        let live = modes::live::Live::new(&mut ctx);
+        let mut shell = Shell::new(ctx, Box::new(live));
+        let mut term = Terminal::new(TestBackend::new(40, 41)).unwrap();
+        let s = frame(&mut shell, &mut term);
+        assert!(s.contains("scénario") && !s.contains("IA (") && !s.contains("clé"), "{s}");
+        assert!(s.contains("MANIPULATEUR") && s.contains("faire appeler"), "{s}");
+        assert!(!s.contains("Adaptateur") && !s.contains("Clavier"), "{s}");
+        // Un point sur la petite touche apparaît dans la saisie.
+        tap(&mut shell, Tap::Key(KeyCode::Char('.')));
+        assert!(frame(&mut shell, &mut term).contains('·'));
+        // « faire appeler » : le correspondant lance appel.
+        shell.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        frame(&mut shell, &mut term);
+        tap(&mut shell, Tap::Key(KeyCode::Enter));
+        let s = frame(&mut shell, &mut term);
+        assert!(s.contains("couper") || s.contains("copie"), "{s}");
+        ui::touch::set_mobile(false);
+    }
+
+    #[test]
+    fn settings_scroll_with_the_selection_and_take_a_callsign_by_touch() {
+        ui::touch::set_mobile(true);
+        let mut shell = Shell::new(Ctx::test(), Box::new(ui::settings::Settings::new()));
+        // Petit écran : la liste ne tient pas, elle suit la sélection.
+        let mut term = Terminal::new(TestBackend::new(40, 34)).unwrap();
+        let s = frame(&mut shell, &mut term);
+        assert!(s.contains("Langue de l'interface") && s.contains("↓"), "{s}");
+        // Pas de clé d'API à saisir sur mobile.
+        let key = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        let mut seen = String::new();
+        for _ in 0..20 {
+            seen.push_str(&frame(&mut shell, &mut term));
+            shell.key(key);
+        }
+        assert!(seen.contains("Indicatif d'entraînement") && seen.contains("Caractères débloqués"), "{seen}");
+        assert!(!seen.contains("Clé d'API"), "{seen}");
+
+        // Jusqu'à l'indicatif, puis saisie au clavier tactile.
+        let mut shell = Shell::new(Ctx::test(), Box::new(ui::settings::Settings::new()));
+        while !frame(&mut shell, &mut term).contains("▏") {
+            let s = frame(&mut shell, &mut term);
+            if s.contains("saisir") {
+                tap(&mut shell, Tap::Key(KeyCode::Enter));
+            } else {
+                shell.key(key);
+            }
+        }
+        for c in ['F', '4', 'X', 'Y', 'Z'] {
+            tap(&mut shell, Tap::Key(KeyCode::Char(c)));
+            frame(&mut shell, &mut term);
+        }
+        assert!(frame(&mut shell, &mut term).contains("F4XYZ▏"));
+        tap(&mut shell, Tap::Key(KeyCode::Enter));
+        assert_eq!(shell.ctx.cfg.callsign, "F4XYZ");
         ui::touch::set_mobile(false);
     }
 
