@@ -1,6 +1,7 @@
 //! Réglages utilisateur, sauvegardés en TOML dans ~/.config/tita/config.toml.
 
 use crate::curriculum::Track;
+use crate::midi::Keyer;
 use crate::morse::Timing;
 use anyhow::Result;
 use directories::ProjectDirs;
@@ -14,6 +15,54 @@ use std::sync::OnceLock;
 pub enum Lang {
     Fr,
     En,
+}
+
+/// Ce qu'on émet dans le mode émission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SendKind {
+    Chars,
+    Words,
+    Free,
+}
+
+/// Silence exigé avant de décoder un caractère, puis un espace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tolerance {
+    /// Souple pour une manipulation à la main, standard sinon.
+    Auto,
+    Relaxed,
+    Standard,
+    Strict,
+}
+
+impl Tolerance {
+    /// Tolérance effective pour ce type de manipulateur.
+    pub fn resolve(self, keyer: Keyer) -> Tolerance {
+        match self {
+            Tolerance::Auto if keyer.manual() => Tolerance::Relaxed,
+            Tolerance::Auto => Tolerance::Standard,
+            other => other,
+        }
+    }
+
+    /// (fin de caractère, espace entre mots), en durées de point.
+    pub fn gaps(self, keyer: Keyer) -> (f32, f32) {
+        match self.resolve(keyer) {
+            Tolerance::Relaxed => (5.0, 10.0),
+            Tolerance::Strict => (2.5, 6.0),
+            _ => (3.0, 7.0),
+        }
+    }
+}
+
+/// D'où vient le son quand on manipule sur l'adaptateur.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sidetone {
+    Computer,
+    Adapter,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,6 +91,20 @@ pub struct Config {
     pub ui_lang: Lang,
     /// "auto" ; sous Linux aussi "pw-cat" ou "aplay".
     pub backend: String,
+    /// Chercher une nouvelle version sur GitHub au lancement (une fois par jour).
+    pub check_updates: bool,
+    /// Émission : type d'exercice.
+    pub send_kind: SendKind,
+    /// Émission : nombre d'exercices par session.
+    pub send_count: u32,
+    /// Émission : vitesse visée (mots/minute).
+    pub send_wpm: f32,
+    /// Émission : type de manipulateur réglé sur l'adaptateur Vail.
+    pub keyer: Keyer,
+    /// Émission : tolérance du décodeur sur les silences.
+    pub send_tolerance: Tolerance,
+    /// Émission : retour sonore de l'adaptateur (ordinateur ou buzzer).
+    pub sidetone: Sidetone,
     /// Si vrai, `save` ne fait rien (tests).
     #[serde(skip)]
     pub ephemeral: bool,
@@ -61,6 +124,13 @@ impl Default for Config {
             lang: Lang::Fr,
             ui_lang: Lang::Fr,
             backend: "auto".into(),
+            check_updates: true,
+            send_kind: SendKind::Chars,
+            send_count: 20,
+            send_wpm: 20.0,
+            keyer: Keyer::IambicB,
+            send_tolerance: Tolerance::Auto,
+            sidetone: Sidetone::Computer,
             ephemeral: false,
         }
     }

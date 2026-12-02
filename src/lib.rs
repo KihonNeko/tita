@@ -10,11 +10,13 @@ pub mod config;
 pub mod curriculum;
 pub mod data;
 pub mod i18n;
+pub mod midi;
 pub mod modes;
 pub mod morse;
 pub mod picker;
 pub mod stats;
 pub mod ui;
+pub mod update;
 
 pub use ratatui;
 pub use crossterm;

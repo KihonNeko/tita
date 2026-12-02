@@ -5,6 +5,7 @@ pub mod results;
 pub mod settings;
 pub mod stats_screen;
 pub mod touch;
+pub mod update_screen;
 
 pub use touch::{mobile, Face, Tap, Zone};
 

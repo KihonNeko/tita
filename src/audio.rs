@@ -300,6 +300,12 @@ impl Audio {
         self.shared.suspended.store(on, Ordering::Relaxed);
     }
 
+    /// Le son continu du manipulateur est-il demandé ?
+    #[cfg(test)]
+    pub fn key_is_down(&self) -> bool {
+        self.shared.key_down.load(Ordering::Relaxed)
+    }
+
     /// Attend la fin de la file (usage CLI, pas dans l'interface).
     pub fn wait_idle(&self) {
         while !self.is_idle() {

@@ -42,6 +42,14 @@ fn main() {
     }
 }
 
+/// Une publication fictive, pour montrer l'annonce de mise à jour.
+fn release() -> tita::update::Release {
+    tita::update::Release {
+        version: "0.5.0".into(),
+        url: "https://github.com/KihonNeko/tita/releases/download/v0.5.0/tita-v0.5.0-android.apk".into(),
+    }
+}
+
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
@@ -78,11 +86,18 @@ fn scene(first: Box<dyn Screen>, unlocked: usize, history: bool, en: bool) -> Sh
     // Muet, mais sans l'avertissement « pas de sortie audio » sur les captures.
     let mut audio = Audio::new("none", 650.0, 0.0);
     audio.available = true;
-    Shell::new(Ctx { cfg, stats, audio }, first)
+    Shell::new(Ctx { cfg, stats, audio, updates: Default::default() }, first)
 }
 
 fn shots(dir: &Path, w: usize, h: usize, scale: f32, en: bool) -> Result<(), Box<dyn std::error::Error>> {
     ui::touch::set_mobile(true);
+    // Comme sur Android : l'installation est remise au système (rien n'est
+    // téléchargé ici, les captures ne font que montrer l'écran).
+    tita::update::set_platform(tita::update::Platform {
+        asset_suffix: "android.apk",
+        fetch: |_| Err(tita::update::Error::Network),
+        install: |_| Ok(()),
+    });
     std::fs::create_dir_all(dir)?;
     let all = tita::morse::TABLE.len();
     type Setup = Box<dyn Fn(&mut View)>;
@@ -126,7 +141,21 @@ fn shots(dir: &Path, w: usize, h: usize, scale: f32, en: bool) -> Result<(), Box
                 }
             }),
         ),
-        ("12-sending", scene(Box::new(modes::send::SendMode::new()), 10, true, en), none()),
+        ("12-sending-setup", scene(Box::new(modes::send::SendMode::new()), 10, true, en), keys(vec![KeyCode::Down; 2])),
+        ("12b-sending", scene(Box::new(modes::send::SendMode::new()), 10, true, en), keys(vec![KeyCode::Enter])),
+        (
+            "17-update-menu",
+            scene(Box::new(ui::menu::Menu::new()), 10, true, en),
+            Box::new(|v: &mut View| v.shell.ctx.updates.available = Some(release())),
+        ),
+        (
+            "18-update",
+            scene(Box::new(ui::menu::Menu::new()), 10, true, en),
+            Box::new(|v: &mut View| {
+                v.shell.ctx.updates.available = Some(release());
+                v.shell.key(key(KeyCode::Char('u')));
+            }),
+        ),
         ("13-settings", scene(Box::new(ui::settings::Settings::new()), 10, true, en), keys(vec![KeyCode::Down; 2])),
         ("14-stats", scene(Box::new(ui::stats_screen::StatsScreen::new()), 18, true, en), none()),
         ("15-stats-chars", scene(Box::new(ui::stats_screen::StatsScreen::new()), 18, true, en), keys(vec![KeyCode::Tab])),

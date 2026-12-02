@@ -4,12 +4,12 @@ use crate::view::{Insets, View};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tita::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tita::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, ModifierKeyCode};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyLocation, NamedKey};
 use winit::window::{Window, WindowId};
 
 /// Période de la logique temporelle (minuteries, décodage du manipulateur).
@@ -36,9 +36,15 @@ struct App {
 }
 
 /// Touche du clavier (physique, ou « retour » d'Android) -> touche de terminal.
-fn key_code(key: &Key) -> Option<KeyCode> {
+fn key_code(key: &Key, location: KeyLocation) -> Option<KeyCode> {
     Some(match key {
         Key::Named(named) => match named {
+            // Ctrl seul : un manipulateur, ou l'adaptateur Vail en mode clavier
+            // (palette de gauche = Ctrl gauche, de droite = Ctrl droit).
+            NamedKey::Control => KeyCode::Modifier(match location {
+                KeyLocation::Right => ModifierKeyCode::RightControl,
+                _ => ModifierKeyCode::LeftControl,
+            }),
             NamedKey::Enter => KeyCode::Enter,
             // Le geste ou bouton « retour » d'Android arrive comme une touche.
             NamedKey::Escape | NamedKey::BrowserBack | NamedKey::GoBack => KeyCode::Esc,
@@ -179,7 +185,7 @@ impl ApplicationHandler for App {
                 self.dirty = true;
             }
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
-                if let Some(code) = key_code(&event.logical_key) {
+                if let Some(code) = key_code(&event.logical_key, event.location) {
                     let key = KeyEvent::new(code, KeyModifiers::NONE);
                     match event.state {
                         ElementState::Pressed => {

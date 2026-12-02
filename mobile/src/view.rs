@@ -153,7 +153,7 @@ mod tests {
         tita::ui::touch::set_mobile(true);
         let cfg = Config { ephemeral: true, ..Config::default() };
         let stats = Stats { ephemeral: true, ..Stats::default() };
-        let ctx = Ctx { cfg, stats, audio: Audio::new("none", 650.0, 0.0) };
+        let ctx = Ctx { cfg, stats, audio: Audio::new("none", 650.0, 0.0), updates: Default::default() };
         View::new(Shell::new(ctx, Box::new(Menu::new())))
     }
 

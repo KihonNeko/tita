@@ -13,6 +13,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -37,11 +41,22 @@ jobs:
           key: android-${{ hashFiles('Cargo.lock') }}
       - name: test
         run: cargo test -p tita -p tita-mobile
+      - name: check that the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "v$v" = "${{ github.ref_name }}" ] || { echo "tag ${{ github.ref_name }} but Cargo.toml says $v"; exit 1; }
       - name: build the apk
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
             export ANDROID_KEYSTORE="$RUNNER_TEMP/release.keystore"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            # Android only installs an update signed with the same key as the
+            # installed app: a release signed with a one-off key could never
+            # be updated, and the in-app updater would offer it all the same.
+            echo "::error::A release needs the signing secrets ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS (see mobile/build-apk.sh)."
+            exit 1
           fi
           VERSION_CODE=${{ github.run_number }} mobile/build-apk.sh
           cp target/apk/tita.apk "tita-${GITHUB_REF_NAME//\//-}-android.apk"

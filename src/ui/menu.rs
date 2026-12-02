@@ -39,8 +39,8 @@ const ITEMS: &[(&str, &str, &str, &str)] = &[
      "Indicatifs, codes Q, abréviations, échanges simulés.",
      "Callsigns, Q codes, abbreviations, simulated contacts."),
     ("Émission", "Sending",
-     "Manipule au clavier, l'appli décode ton rythme.",
-     "Key with the keyboard, the app decodes your rhythm."),
+     "Manipule au clavier ou sur un adaptateur Vail, l'appli décode ton rythme.",
+     "Key with the keyboard or a Vail adapter, the app decodes your rhythm."),
     ("Statistiques", "Statistics",
      "Précision et temps de réaction par caractère, confusions.",
      "Accuracy and reaction time per character, confusions."),
@@ -110,7 +110,11 @@ impl Menu {
         let mut status = vec![
             Line::styled(place, bold(ui::ACCENT)),
             Line::styled(format!("{} {unlocked}/{total}", ui::bar(unlocked as f32 / total as f32, 20)), dim()),
-            Line::styled(
+        ];
+        // Une mise à jour prend la place de la ligne de vitesse : tout le
+        // menu doit continuer à tenir sur l'écran.
+        if ctx.updates.available.is_none() {
+            status.push(Line::styled(
                 tr!(
                     "{:.0}/{:.0} mots/min · série {} j · {} auj.",
                     "{:.0}/{:.0} wpm · {}-day streak · {} today",
@@ -120,14 +124,31 @@ impl Menu {
                     ui::mmss(ctx.stats.secs_today() as u64)
                 ),
                 dim(),
-            ),
-        ];
+            ));
+        }
         if !ctx.audio.available {
             status.push(Line::styled(t("⚠ pas de sortie audio", "⚠ no audio output"), bold(ui::ERR)));
         }
         let status = Paragraph::new(status).wrap(ratatui::widgets::Wrap { trim: true });
-        let status_h = (status.line_count(area.width) as u16).min(area.height);
+        let mut status_h = (status.line_count(area.width) as u16).min(area.height);
         f.render_widget(status, ratatui::layout::Rect { height: status_h, ..area });
+        if let Some(release) = &ctx.updates.available {
+            // Bandeau à toucher, comme la touche « u » du terminal.
+            let y = area.y + status_h + 1;
+            if y < area.y + area.height {
+                let full = f.area();
+                let rect = ratatui::layout::Rect { x: full.x, y, width: full.width, height: 1 };
+                ui::touch::zone(rect, Some(ui::Tap::Key(KeyCode::Char('u'))), ui::Face::Selected);
+                let text = Span::styled(
+                    tr!("↑ tita {} disponible", "↑ tita {} available", release.version),
+                    bold(ui::OK),
+                );
+                let go = Span::styled(t("installer ›", "install ›"), bold(ratatui::style::Color::White));
+                let inner = ratatui::layout::Rect { x: area.x, width: area.width, ..rect };
+                f.render_widget(Paragraph::new(ui::split_line(text, go, inner.width)), inner);
+                status_h += 2;
+            }
+        }
 
         // Une carte par mode : nom et description si la place le permet,
         // nom seul sur un petit écran.
@@ -164,6 +185,11 @@ impl Screen for Menu {
             KeyCode::Home => self.sel = 0,
             KeyCode::End => self.sel = ITEMS.len() - 1,
             KeyCode::Enter | KeyCode::Char(' ') => return self.open(ctx),
+            KeyCode::Char('u') => {
+                if let Some(release) = ctx.updates.available.clone() {
+                    return Nav::Push(Box::new(ui::update_screen::UpdateScreen::new(release)));
+                }
+            }
             KeyCode::Esc | KeyCode::Char('q') => return Nav::Quit,
             _ => {}
         }
@@ -178,20 +204,25 @@ impl Screen for Menu {
         self.open(ctx)
     }
 
+    fn on_tick(&mut self, ctx: &mut Ctx) -> Nav {
+        ctx.updates.poll();
+        Nav::Stay
+    }
+
     fn draw(&mut self, f: &mut Frame, ctx: &Ctx) {
         if ui::mobile() {
             return self.draw_mobile(f, ctx);
         }
-        let area = ui::frame(
-            f,
-            t("Apprendre le Morse à l'oreille", "Learn Morse code by ear"),
-            &[
-                ("↑↓", t("choisir", "choose")),
-                (t("Entrée", "Enter"), t("lancer", "start")),
-                ("q", t("quitter", "quit")),
-            ],
-        );
-        let [status, _, list, desc] = Layout::vertical([
+        let mut hints = vec![
+            ("↑↓", t("choisir", "choose")),
+            (t("Entrée", "Enter"), t("lancer", "start")),
+        ];
+        if ctx.updates.available.is_some() {
+            hints.push(("u", t("mettre à jour", "update")));
+        }
+        hints.push(("q", t("quitter", "quit")));
+        let area = ui::frame(f, t("Apprendre le Morse à l'oreille", "Learn Morse code by ear"), &hints);
+        let [status, notice, list, desc] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Length(1),
             Constraint::Min(ITEMS.len() as u16),
@@ -231,6 +262,16 @@ impl Screen for Menu {
                     t("   ⚠ pas de sortie audio", "   ⚠ no audio output")
                 }, bold(ui::ERR)));
         }
+        // Sur sa propre ligne (celle laissée vide sous l'état) : la précédente
+        // est déjà pleine dans un terminal de 80 colonnes.
+        if let Some(release) = &ctx.updates.available {
+            let text = tr!(
+                "↑ tita {} est disponible : touche u pour l'installer",
+                "↑ tita {} is available: press u to install it",
+                release.version
+            );
+            f.render_widget(Paragraph::new(Line::styled(text, bold(ui::OK))), notice);
+        }
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(vec![
@@ -257,5 +298,40 @@ impl Screen for Menu {
             .collect();
         f.render_widget(Paragraph::new(lines), list);
         f.render_widget(Paragraph::new(Line::styled(t(ITEMS[self.sel].2, ITEMS[self.sel].3), dim())), desc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::render_to_string;
+    use crate::update::Release;
+    use crossterm::event::KeyModifiers;
+
+    #[test]
+    fn announces_an_update_and_opens_it() {
+        let mut ctx = Ctx::test();
+        let mut m = Menu::new();
+        let u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE);
+        // Rien à installer : rien d'affiché, la touche ne fait rien.
+        let out = render_to_string(&mut m, &ctx, 80, 24);
+        assert!(!out.contains("disponible") && !out.contains("mettre à jour"), "{out}");
+        assert!(matches!(m.on_key(u, &mut ctx), Nav::Stay));
+
+        ctx.updates.available = Some(Release { version: "9.9.9".into(), url: String::new() });
+        // Lisible en entier dans 80 colonnes, sans rien retirer du menu.
+        let out = render_to_string(&mut m, &ctx, 80, 24);
+        assert!(out.contains("↑ tita 9.9.9 est disponible : touche u pour l'installer"), "{out}");
+        assert!(out.contains("u mettre à jour") && out.contains("Quitter") && out.contains("Débloqués"), "{out}");
+        assert!(matches!(m.on_tick(&mut ctx), Nav::Stay));
+        assert!(matches!(m.on_key(u, &mut ctx), Nav::Push(_)));
+
+        crate::i18n::set(crate::config::Lang::En);
+        let out = render_to_string(&mut m, &ctx, 80, 24);
+        assert!(out.contains("↑ tita 9.9.9 is available: press u to install it") && out.contains("u update"), "{out}");
+        crate::i18n::set(crate::config::Lang::Fr);
+        for (w, h) in [(20, 6), (1, 1)] {
+            render_to_string(&mut m, &ctx, w, h);
+        }
     }
 }

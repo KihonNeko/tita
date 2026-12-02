@@ -30,7 +30,7 @@ TOOLCHAIN=$NDK/toolchains/llvm/prebuilt/$HOST/bin
 ABIS=${ABIS:-"arm64-v8a armeabi-v7a"}
 MIN_SDK=26
 TARGET_SDK=34
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' mobile/Cargo.toml | head -1)
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 VERSION_CODE=${VERSION_CODE:-1}
 OUT=target/apk
 

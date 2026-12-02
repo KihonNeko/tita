@@ -5,6 +5,8 @@
     package="io.github.kihonneko.tita">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <!-- Only to ask GitHub, once a day, whether a newer version exists. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:label="tita"

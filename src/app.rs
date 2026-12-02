@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::morse::Timing;
 use crate::stats::{self, Session, Stats};
 use crate::ui::{self, Tap, Zone};
+use crate::update::Updates;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
@@ -16,6 +17,8 @@ pub struct Ctx {
     pub cfg: Config,
     pub stats: Stats,
     pub audio: Audio,
+    /// Mise à jour disponible, si la vérification en a trouvé une.
+    pub updates: Updates,
 }
 
 /// Bilan d'une session, à passer à `Ctx::finish`.
@@ -42,7 +45,7 @@ impl Ctx {
     pub fn test() -> Ctx {
         let cfg = Config { ephemeral: true, ..Config::default() };
         let stats = Stats { ephemeral: true, ..Stats::default() };
-        Ctx { cfg, stats, audio: Audio::new("none", 650.0, 0.0) }
+        Ctx { cfg, stats, audio: Audio::new("none", 650.0, 0.0), updates: Updates::default() }
     }
 
     pub fn timing(&self) -> Timing {
@@ -418,7 +421,66 @@ mod tests {
             Box::new(modes::send::SendMode::new()),
             Box::new(ui::stats_screen::StatsScreen::new()),
             Box::new(ui::settings::Settings::new()),
+            Box::new(ui::update_screen::UpdateScreen::new(release())),
         ]
+    }
+
+    fn release() -> crate::update::Release {
+        crate::update::Release {
+            version: "9.9.9".into(),
+            url: "https://github.com/KihonNeko/tita/releases/download/v9.9.9/tita-v9.9.9-android.apk".into(),
+        }
+    }
+
+    #[test]
+    fn the_menu_offers_an_update_as_a_banner_to_tap() {
+        ui::touch::set_mobile(true);
+        for h in [34, 41] {
+            let mut ctx = Ctx::test();
+            ctx.updates.available = Some(release());
+            let mut shell = Shell::new(ctx, Box::new(ui::menu::Menu::new()));
+            let mut term = Terminal::new(TestBackend::new(40, h)).unwrap();
+            let s = frame(&mut shell, &mut term);
+            assert!(s.contains("↑ tita 9.9.9 disponible") && s.contains("installer ›"), "{s}");
+            // Le bandeau ne chasse aucun mode de l'écran.
+            assert!(s.contains("Lettres") && s.contains("Réglages"), "{s}");
+            tap(&mut shell, Tap::Key(KeyCode::Char('u')));
+            let s = frame(&mut shell, &mut term);
+            assert!(s.contains("Mise à jour") && s.contains("9.9.9"), "{s}");
+            // Retour sans rien installer : le bandeau est toujours là.
+            tap(&mut shell, Tap::Key(KeyCode::Esc));
+            assert!(frame(&mut shell, &mut term).contains("↑ tita 9.9.9 disponible"));
+        }
+        ui::touch::set_mobile(false);
+    }
+
+    #[test]
+    fn the_sending_setup_is_driven_by_touch() {
+        ui::touch::set_mobile(true);
+        let mut shell = Shell::new(Ctx::test(), Box::new(modes::send::SendMode::new()));
+        let mut term = Terminal::new(TestBackend::new(40, 41)).unwrap();
+        let s = frame(&mut shell, &mut term);
+        // Les réglages de l'adaptateur MIDI n'ont pas de sens au doigt.
+        assert!(s.contains("Exercice") && s.contains("Vitesse visée") && s.contains("Tolérance"), "{s}");
+        assert!(!s.contains("adaptateur") && !s.contains("Adaptateur"), "{s}");
+        // Au doigt, la tolérance automatique est la souple.
+        assert!(s.contains("Auto (souple)"), "{s}");
+
+        // Toucher une carte la sélectionne, les flèches changent sa valeur.
+        tap(&mut shell, Tap::Item(2));
+        let before = shell.ctx.cfg.send_wpm;
+        frame(&mut shell, &mut term);
+        tap(&mut shell, Tap::Key(KeyCode::Right));
+        assert_eq!(shell.ctx.cfg.send_wpm, before + 1.0);
+
+        // « commencer » lance l'exercice, avec les mêmes touches de manipulation.
+        frame(&mut shell, &mut term);
+        tap(&mut shell, Tap::Key(KeyCode::Enter));
+        let s = frame(&mut shell, &mut term);
+        assert!(s.contains("À émettre") && s.contains("MANIPULATEUR") && s.contains("écouter"), "{s}");
+        tap(&mut shell, Tap::Key(KeyCode::Char('.')));
+        assert!(frame(&mut shell, &mut term).contains('·'));
+        ui::touch::set_mobile(false);
     }
 
     #[test]

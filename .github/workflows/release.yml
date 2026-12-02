@@ -28,6 +28,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: check that the tag matches the version
+        shell: bash
+        run: |
+          # the updater compares versions: a release that still announces the
+          # old one would be offered again forever
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "v$v" = "${{ github.ref_name }}" ] || { echo "tag ${{ github.ref_name }} but Cargo.toml says $v"; exit 1; }
       - name: install target
         run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
       - name: install musl tools

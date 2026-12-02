@@ -6,6 +6,8 @@
 //! - `window` : la boucle d'événements (Android, ou fenêtre d'essai sur PC :
 //!   voir `examples/preview.rs`).
 
+#[cfg(target_os = "android")]
+mod android;
 pub mod render;
 pub mod view;
 pub mod window;
@@ -15,6 +17,7 @@ use tita::audio::Audio;
 use tita::config::Config;
 use tita::stats::Stats;
 use tita::ui::menu::Menu;
+use tita::update::Updates;
 
 /// L'application telle qu'elle démarre sur mobile : réglages et progression
 /// chargés, mise en page tactile, menu à l'écran.
@@ -23,7 +26,8 @@ pub fn start() -> Shell {
     let cfg = Config::load();
     tita::i18n::set(cfg.ui_lang);
     let audio = Audio::new(&cfg.backend, cfg.freq, cfg.volume);
-    Shell::new(Ctx { cfg, stats: Stats::load(), audio }, Box::new(Menu::new()))
+    let updates = Updates::start(cfg.check_updates);
+    Shell::new(Ctx { cfg, stats: Stats::load(), audio, updates }, Box::new(Menu::new()))
 }
 
 #[cfg(target_os = "android")]
@@ -46,6 +50,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     }
     let french = app.config().language().is_some_and(|l| l.to_lowercase().starts_with("fr"));
     config::set_system_lang(if french { Lang::Fr } else { Lang::En });
+    // Ni `curl` ni exécutable à remplacer ici : la mise à jour passe par le système.
+    tita::update::set_platform(android::platform());
     // Une session d'écoute ne touche pas l'écran pendant de longues secondes.
     app.set_window_flags(WindowManagerFlags::KEEP_SCREEN_ON, WindowManagerFlags::empty());
 
@@ -55,4 +61,14 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     }
     // Tout est déjà enregistré ; sortir pour de bon rend la main au système.
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    /// La version de l'APK vient de ce paquet, celle que compare la mise à
+    /// jour vient du cœur : elles doivent avancer ensemble.
+    #[test]
+    fn the_app_and_the_core_share_one_version() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), tita::update::CURRENT);
+    }
 }
