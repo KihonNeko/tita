@@ -1,11 +1,15 @@
 //! Réglages : liste modifiable au clavier, enregistrée à la sortie.
+//!
+//! La plupart se règlent avec ← →. L'indicatif et la clé d'API sont du
+//! texte : Entrée ouvre la saisie, Entrée la valide, Échap l'abandonne.
 
 use crate::app::{Ctx, Nav, Screen};
-use crate::config::Lang;
+use crate::config::{self, Lang};
 use crate::curriculum::Track;
 use crate::i18n::t;
+use crate::modes::live::is_call;
 use crate::ui::{self, bold, dim};
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
@@ -24,6 +28,8 @@ enum Item {
     ShowPattern,
     Lang,
     Updates,
+    Callsign,
+    AiKey,
     Unlocked,
 }
 
@@ -39,6 +45,8 @@ const ITEMS: &[Item] = &[
     Item::ShowPattern,
     Item::Lang,
     Item::Updates,
+    Item::Callsign,
+    Item::AiKey,
     Item::Unlocked,
 ];
 
@@ -47,6 +55,21 @@ pub const EFF_WPM_MIN: f32 = 4.0;
 pub const FREQ: (f32, f32) = (400.0, 1000.0);
 pub const SESSION_MIN: (i32, i32) = (1, 30);
 pub const THRESHOLD_PCT: (i32, i32) = (70, 100);
+const CALLSIGN_MAX: usize = 10;
+/// Bien au-delà de la longueur d'une clé : borne une saisie accidentelle.
+const KEY_MAX: usize = 300;
+
+/// Clé masquée pour l'affichage : son début reconnaissable et ses 4 derniers
+/// caractères, jamais le reste.
+fn masked(key: &str) -> String {
+    let n = key.chars().count();
+    if n <= 12 {
+        return "•".repeat(n);
+    }
+    let head: String = key.chars().take(7).collect();
+    let tail: String = key.chars().skip(n - 4).collect();
+    format!("{head}…{tail}")
+}
 
 impl Item {
     fn label(self) -> &'static str {
@@ -62,6 +85,8 @@ impl Item {
             Item::ShowPattern => t("Motif après une erreur", "Pattern after an error"),
             Item::Lang => t("Langue des mots", "Word list language"),
             Item::Updates => t("Chercher les mises à jour", "Check for updates"),
+            Item::Callsign => t("Indicatif d'entraînement", "Practice callsign"),
+            Item::AiKey => t("Clé d'API Claude", "Claude API key"),
             Item::Unlocked => t("Caractères débloqués", "Unlocked characters"),
         }
     }
@@ -134,6 +159,24 @@ impl Item {
                  announces it in the menu. Nothing is installed without your consent. \
                  The \"tita update\" command does the same on demand.",
             ),
+            Item::Callsign => t(
+                "L'indicatif que tu manipules dans le contact en direct (menu Radio). Sans licence, \
+                 c'est un indicatif fictif qui ne sert qu'ici. Entrée pour le modifier.",
+                "The callsign you key in the live contact (Radio menu). Without a licence it is a \
+                 made-up callsign used only here. Enter to change it.",
+            ),
+            Item::AiKey => t(
+                "Avec une clé, le correspondant du contact en direct est une IA (Claude Haiku, une \
+                 fraction de centime par contact) qui s'adapte à ce que tu émets et commente ton trafic. \
+                 Sans clé, il suit un scénario. Clé à créer sur platform.claude.com (un abonnement Claude \
+                 n'en donne pas). Seul le texte décodé part chez Anthropic. Elle est gardée en clair dans \
+                 le fichier de réglages. Entrée pour la coller, vide pour l'effacer.",
+                "With a key, the live contact partner is an AI (Claude Haiku, a fraction of a cent per \
+                 contact) that adapts to what you send and reviews your procedure. Without one it follows \
+                 a script. Create the key on platform.claude.com (a Claude subscription does not include \
+                 one). Only the decoded text goes to Anthropic. It is stored in plain text in the \
+                 settings file. Enter to paste it, empty to remove it.",
+            ),
             Item::Unlocked => t(
                 "Nombre de caractères du parcours actif déjà débloqués. ← en retire un, → en ajoute un : \
                  utile si tu connais déjà une partie de l'alphabet.",
@@ -146,11 +189,71 @@ impl Item {
 
 pub struct Settings {
     sel: usize,
+    /// Saisie de texte en cours (indicatif, clé) : ce qui a été tapé.
+    edit: Option<String>,
+    /// La dernière saisie validée n'était pas acceptable.
+    rejected: bool,
 }
 
 impl Settings {
     pub fn new() -> Self {
-        Settings { sel: 0 }
+        Settings { sel: 0, edit: None, rejected: false }
+    }
+
+    /// Réglage saisi comme du texte, pas avec ← →.
+    fn is_text(item: Item) -> bool {
+        matches!(item, Item::Callsign | Item::AiKey)
+    }
+
+    /// Touche pendant une saisie de texte.
+    fn edit_key(&mut self, key: KeyEvent, ctx: &mut Ctx) {
+        let item = self.item();
+        let Some(buf) = self.edit.as_mut() else { return };
+        match key.code {
+            KeyCode::Esc => self.edit = None,
+            KeyCode::Backspace => {
+                buf.pop();
+            }
+            KeyCode::Enter => {
+                let text = std::mem::take(buf);
+                match item {
+                    // Vide : un nouvel indicatif sera tiré au prochain contact.
+                    Item::Callsign if text.is_empty() || is_call(&text) => ctx.cfg.callsign = text,
+                    Item::Callsign => {
+                        self.rejected = true;
+                        *buf = text;
+                        return;
+                    }
+                    _ => ctx.cfg.ai_key = config::clean_key(&text),
+                }
+                self.edit = None;
+                let _ = ctx.cfg.save();
+            }
+            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                let n = buf.chars().count();
+                match item {
+                    Item::Callsign if (c.is_ascii_alphanumeric() || c == '/') && n < CALLSIGN_MAX => {
+                        buf.push(c.to_ascii_uppercase())
+                    }
+                    // Mêmes caractères que ceux gardés à l'enregistrement.
+                    Item::AiKey if !config::clean_key(c.encode_utf8(&mut [0; 4])).is_empty() && n < KEY_MAX => {
+                        buf.push(c)
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Valeur affichée pendant la saisie : la clé reste masquée même là.
+    fn editing_value(item: Item, buf: &str) -> String {
+        if item != Item::AiKey {
+            return format!("{buf}▏");
+        }
+        let n = buf.chars().count();
+        let tail: String = buf.chars().skip(n.saturating_sub(4)).collect();
+        format!("{}{tail}▏  ({n})", "•".repeat(n.saturating_sub(4).min(12)))
     }
 
     fn item(&self) -> Item {
@@ -178,6 +281,15 @@ impl Settings {
             }
             Item::Lang => lang_name(c.lang),
             Item::Updates => if c.check_updates { t("oui", "yes") } else { t("non", "no") }.to_string(),
+            Item::Callsign if c.callsign.is_empty() => {
+                t("tiré au premier contact", "drawn at the first contact").to_string()
+            }
+            Item::Callsign => c.callsign.clone(),
+            Item::AiKey if !config::clean_key(&c.ai_key).is_empty() => masked(&config::clean_key(&c.ai_key)),
+            Item::AiKey if c.key_from_env() => {
+                crate::tr!("variable {}", "{} variable", config::KEY_ENV)
+            }
+            Item::AiKey => t("aucune : correspondant scénarisé", "none: scripted partner").to_string(),
             Item::Unlocked => {
                 format!("{} / {}", ctx.stats.unlocked(c.track), c.track.order().len())
             }
@@ -239,6 +351,8 @@ impl Settings {
                 }
             }
             Item::Updates => c.check_updates = !c.check_updates,
+            // Du texte : rien à faire d'un cran de plus ou de moins.
+            Item::Callsign | Item::AiKey => {}
             Item::Unlocked => {
                 let track = c.track;
                 let n = ctx.stats.unlocked(track) as i64 + dir as i64;
@@ -272,8 +386,19 @@ impl Screen for Settings {
     }
 
     fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Nav {
+        if self.edit.is_some() {
+            self.rejected = false;
+            self.edit_key(key, ctx);
+            return Nav::Stay;
+        }
         let n = ITEMS.len();
         match key.code {
+            KeyCode::Enter if Self::is_text(self.item()) => {
+                // La clé ne se retouche pas : on la recolle en entier.
+                let start = if self.item() == Item::Callsign { ctx.cfg.callsign.clone() } else { String::new() };
+                self.edit = Some(start);
+                self.rejected = false;
+            }
             KeyCode::Up | KeyCode::Char('k') => self.sel = (self.sel + n - 1) % n,
             KeyCode::Down | KeyCode::Char('j') => self.sel = (self.sel + 1) % n,
             KeyCode::Home => self.sel = 0,
@@ -291,29 +416,38 @@ impl Screen for Settings {
     }
 
     fn draw(&mut self, f: &mut Frame, ctx: &Ctx) {
-        let area = ui::frame(
-            f,
-            t("Réglages", "Settings"),
-            &[
+        let current = self.item();
+        let hints: Vec<(&str, &str)> = if self.edit.is_some() {
+            vec![(t("Entrée", "Enter"), t("valider", "confirm")), (t("Échap", "Esc"), t("annuler", "cancel"))]
+        } else {
+            vec![
                 ("↑↓", t("choisir", "select")),
-                ("←→", t("modifier", "change")),
+                if Self::is_text(current) {
+                    (t("Entrée", "Enter"), t("saisir", "type it"))
+                } else {
+                    ("←→", t("modifier", "change"))
+                },
                 (t("Espace", "Space"), t("tester le son", "test the sound")),
                 (t("Échap", "Esc"), t("enregistrer et revenir", "save and go back")),
-            ],
-        );
-        let current = self.item();
+            ]
+        };
+        let area = ui::frame(f, t("Réglages", "Settings"), &hints);
         let mut lines: Vec<Line> = Vec::new();
         for item in ITEMS {
             let selected = *item == current;
-            let value = Self::value(*item, ctx);
+            let value = match &self.edit {
+                Some(buf) if selected => Self::editing_value(*item, buf),
+                _ => Self::value(*item, ctx),
+            };
             let label = format!("{:<26}", item.label());
             if selected {
                 lines.push(Line::from(vec![
                     Span::styled(" ▶ ", bold(ui::ACCENT)),
                     Span::styled(label, bold(ui::ACCENT)),
-                    Span::styled("◀ ", dim()),
+                    // Les flèches annoncent ← → : pas sur un réglage en texte.
+                    Span::styled(if Self::is_text(*item) { "  " } else { "◀ " }, dim()),
                     Span::styled(value, bold(Color::White)),
-                    Span::styled(" ▶", dim()),
+                    Span::styled(if Self::is_text(*item) { "" } else { " ▶" }, dim()),
                 ]));
             } else {
                 lines.push(Line::from(vec![
@@ -326,9 +460,10 @@ impl Screen for Settings {
         }
 
         // Liste du parcours actif : débloqués en clair, le reste en gris.
+        // Seulement là où elle renseigne : la place sert sinon à l'aide.
         let track = ctx.cfg.track;
         let unlocked = ctx.stats.unlocked(track);
-        let order = track.order();
+        let order = if matches!(current, Item::Track | Item::Unlocked) { track.order() } else { Vec::new() };
         let per_line = ((area.width as usize).saturating_sub(5) / 2).max(1);
         for (row, chunk) in order.chunks(per_line).enumerate() {
             let mut spans = vec![Span::raw("     ")];
@@ -345,6 +480,15 @@ impl Screen for Settings {
             lines.push(Line::from(spans));
         }
         lines.push(Line::raw(""));
+        if self.rejected {
+            lines.push(Line::styled(
+                t(
+                    "Un indicatif mêle lettres et chiffres, par exemple F4ABC.",
+                    "A callsign mixes letters and digits, for example K1ABC.",
+                ),
+                bold(ui::WARN),
+            ));
+        }
         lines.push(Line::styled(current.help(), dim()));
         if !ctx.audio.available {
             lines.push(Line::styled(
@@ -557,6 +701,79 @@ mod tests {
         assert!(out.contains("Farnsworth"), "{out}");
         ctx.stats.set_unlocked(ctx.cfg.track, 41);
         render_to_string(&mut s, &ctx, 80, 24);
+    }
+
+    #[test]
+    fn api_key_is_typed_masked_and_removable() {
+        let mut ctx = Ctx::test();
+        let mut s = Settings::new();
+        s.sel = ITEMS.iter().position(|i| *i == Item::AiKey).unwrap();
+        let out = render_to_string(&mut s, &ctx, 80, 24);
+        assert!(out.contains("Clé d'API Claude") && out.contains("platform.claude.com"), "{out}");
+        assert!(out.contains("saisir") && out.contains("gardée en clair"), "{out}");
+        // ← → ne font rien sur du texte ; Entrée ouvre la saisie.
+        s.on_key(k(KeyCode::Right), &mut ctx);
+        assert!(s.edit.is_none() && ctx.cfg.ai_key.is_empty());
+        s.on_key(k(KeyCode::Enter), &mut ctx);
+        assert_eq!(s.edit.as_deref(), Some(""));
+        // Les touches du menu (q, j, espace) sont du texte pendant la saisie.
+        let key = "sk-ant-api03-qjhl-ABCDEFGH_1234";
+        for c in key.chars().chain([' ', '"']) {
+            assert!(matches!(s.on_key(k(KeyCode::Char(c)), &mut ctx), Nav::Stay));
+        }
+        s.on_key(k(KeyCode::Char('x')), &mut ctx);
+        s.on_key(k(KeyCode::Backspace), &mut ctx);
+        // Ctrl+lettre n'est pas un caractère de la clé.
+        s.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL), &mut ctx);
+        let out = render_to_string(&mut s, &ctx, 80, 24);
+        assert!(out.contains("••••••••••••1234▏  (31)") && !out.contains("ABCDEFGH"), "{out}");
+        assert!(out.contains("valider") && out.contains("annuler"), "{out}");
+        s.on_key(k(KeyCode::Enter), &mut ctx);
+        assert!(s.edit.is_none());
+        assert_eq!(ctx.cfg.ai_key, key);
+        assert_eq!(ctx.cfg.api_key().as_deref(), Some(key));
+        let out = render_to_string(&mut s, &ctx, 80, 24);
+        assert!(out.contains("sk-ant-…1234") && !out.contains("ABCDEFGH"), "{out}");
+        // Échap abandonne la saisie sans toucher à la clé, ni quitter l'écran.
+        s.on_key(k(KeyCode::Enter), &mut ctx);
+        s.on_key(k(KeyCode::Char('z')), &mut ctx);
+        assert!(matches!(s.on_key(k(KeyCode::Esc), &mut ctx), Nav::Stay));
+        assert_eq!(ctx.cfg.ai_key, key);
+        // Saisie vide validée : la clé est effacée.
+        s.on_key(k(KeyCode::Enter), &mut ctx);
+        s.on_key(k(KeyCode::Enter), &mut ctx);
+        assert!(ctx.cfg.ai_key.is_empty());
+        assert!(render_to_string(&mut s, &ctx, 80, 24).contains("correspondant scénarisé"));
+        assert_eq!(masked("short"), "•••••");
+        assert!(matches!(s.on_key(k(KeyCode::Esc), &mut ctx), Nav::Back));
+    }
+
+    #[test]
+    fn callsign_is_typed_and_checked() {
+        let mut ctx = Ctx::test();
+        let mut s = Settings::new();
+        s.sel = ITEMS.iter().position(|i| *i == Item::Callsign).unwrap();
+        assert!(render_to_string(&mut s, &ctx, 80, 24).contains("tiré au premier contact"));
+        s.on_key(k(KeyCode::Enter), &mut ctx);
+        for c in "f4 x-yz".chars() {
+            s.on_key(k(KeyCode::Char(c)), &mut ctx);
+        }
+        assert!(render_to_string(&mut s, &ctx, 80, 24).contains("F4XYZ▏"));
+        s.on_key(k(KeyCode::Enter), &mut ctx);
+        assert_eq!(ctx.cfg.callsign, "F4XYZ");
+        // La saisie repart de l'indicatif en place ; une forme impossible est refusée.
+        s.on_key(k(KeyCode::Enter), &mut ctx);
+        assert_eq!(s.edit.as_deref(), Some("F4XYZ"));
+        for _ in 0..4 {
+            s.on_key(k(KeyCode::Backspace), &mut ctx);
+        }
+        s.on_key(k(KeyCode::Enter), &mut ctx);
+        assert!(s.edit.is_some() && ctx.cfg.callsign == "F4XYZ");
+        assert!(render_to_string(&mut s, &ctx, 80, 24).contains("mêle lettres et chiffres"));
+        // Vide : accepté, un indicatif sera tiré au prochain contact.
+        s.on_key(k(KeyCode::Backspace), &mut ctx);
+        s.on_key(k(KeyCode::Enter), &mut ctx);
+        assert!(s.edit.is_none() && ctx.cfg.callsign.is_empty());
     }
 
     /// Mots présents uniquement dans la version française de l'écran.

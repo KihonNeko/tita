@@ -463,6 +463,24 @@ pub fn callsign_bases(allowed: &[char]) -> usize {
     prefixes.iter().map(|p| if ends_with_digit(p) { 1 } else { digits.len() }).sum()
 }
 
+/// Station imaginaire : indicatif, prénom de l'opérateur, ville.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Station {
+    pub call: String,
+    pub name: &'static str,
+    pub qth: &'static str,
+}
+
+/// Station tirée au hasard, cohérente (préfixe, prénom et ville du même pays).
+pub fn station(rng: &mut impl Rng) -> Station {
+    let country = pick(rng, COUNTRIES);
+    Station {
+        call: make_call(rng, country.prefixes.iter().copied(), None).expect("indicatif"),
+        name: pick(rng, country.names),
+        qth: pick(rng, country.cities),
+    }
+}
+
 /// Échange radio (QSO) simulé, court, en plusieurs transmissions.
 pub fn qso(rng: &mut impl Rng) -> Vec<String> {
     let ca = pick(rng, COUNTRIES);

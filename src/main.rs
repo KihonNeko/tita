@@ -1,5 +1,6 @@
 //! tita — apprendre le Morse à l'oreille, dans le terminal.
 
+mod ai;
 mod app;
 mod audio;
 mod config;

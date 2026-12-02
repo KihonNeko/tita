@@ -125,7 +125,7 @@ fn parse_release(json: &str, current: &str, suffix: Option<&str>) -> Result<Opti
 
 /// Outil du système. Sous Windows on prend celui de System32 : un `tar` venu
 /// d'un autre environnement (Git Bash...) ne sait pas lire les `.zip`.
-fn tool(name: &str) -> Command {
+pub(crate) fn tool(name: &str) -> Command {
     #[cfg(windows)]
     if let Some(root) = std::env::var_os("SystemRoot") {
         let path = Path::new(&root).join("System32").join(format!("{name}.exe"));

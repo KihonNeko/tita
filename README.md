@@ -72,7 +72,7 @@ progress. Short sessions, several times a day, work best.
 | Stream          | Flux             | A continuous stream that never waits for you; speed adapts to your accuracy. |
 | Words           | Mots             | Common words (French or English) made only of the letters you know.          |
 | Head copy       | Copie de tête    | The whole word plays first, then you type it from memory.                    |
-| Radio           | Radio            | Callsigns, Q codes and abbreviations, simulated contacts, a glossary.        |
+| Radio           | Radio            | Callsigns, Q codes, contacts to copy, a live contact you key, a glossary.    |
 | Sending         | Émission         | Send Morse with a key on a Vail adapter, or the keyboard; tita decodes it.   |
 | Statistics      | Statistiques     | Accuracy and reaction time per character, most frequent confusions.          |
 | Settings        | Réglages         | Language, speeds, tone, volume, session length, learning order.              |
@@ -118,6 +118,38 @@ support the kitty keyboard protocol (kitty, foot, Ghostty, recent Alacritty).
 `.` or `j` sends a dot, `-` or `k` a dash. In the terminals listed above,
 `Space` or `Ctrl` held down works as a straight key.
 
+## Live contact
+
+**Radio → Live contact** is a whole contact where you key your half and a
+partner answers in Morse. Press `Enter` to hear a station call CQ and answer
+it, or key your own CQ. Your over ends when you send `K`, `KN` or `SK` (or
+press `Enter`); the partner then replies at your listening speed.
+
+- What the partner sends stays hidden: you copy it by ear. `Tab` shows it,
+  along with a reminder of what to send next.
+- Lost? Send `AGN` to hear it again, or `QRS` to slow the partner down.
+- `Esc` ends the contact and shows the whole log, the partner's callsign, name
+  and town to check your copy, and your sending rhythm.
+
+Keying works as in **Sending**: Vail adapter, straight key or the two keys.
+You sign with a practice callsign, drawn the first time and kept; change it in
+**Settings**. It is made up and only used here.
+
+### With an AI partner
+
+Without an API key the partner follows a fixed script. With one, it is Claude
+(Haiku): it copes with what you actually sent, mistakes included, answers
+your questions, and finishes with a short review of your procedure.
+
+- Create a key on [platform.claude.com](https://platform.claude.com) and paste
+  it in **Settings → Claude API key**. A Claude subscription does not include
+  API access. A contact costs a fraction of a cent.
+- The key is stored in plain text in tita's settings file (readable by your
+  account only on Linux and macOS). The `ANTHROPIC_API_KEY` environment
+  variable works too and keeps it out of the file.
+- Only the text decoded from your keying and the partner's own transmissions
+  are sent to Anthropic, through the system's `curl`.
+
 ## Characters
 
 62 characters: letters, digits, punctuation, É À È Ç, and special signals.
@@ -145,6 +177,8 @@ Two learning orders are available in **Settings**: lessons by groups of letters
 - **Effective speed**: overall speed, set by the pauses (default 8 wpm).
   Raise it as you improve.
 - **Word list language**: French or English words in the word modes.
+- **Practice callsign** and **Claude API key**: for the live contact; press
+  `Enter` to type or paste them.
 - If you already know some letters, unlock them by hand at the bottom of the
   list.
 

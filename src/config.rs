@@ -104,6 +104,11 @@ pub struct Config {
     pub send_tolerance: Tolerance,
     /// Émission : retour sonore de l'adaptateur (ordinateur ou buzzer).
     pub sidetone: Sidetone,
+    /// Contact en direct : indicatif d'entraînement (vide : tiré au premier lancement).
+    pub callsign: String,
+    /// Contact en direct : clé de l'API Claude pour le correspondant IA.
+    /// En clair dans le fichier, d'où ses droits restreints (voir `save`).
+    pub ai_key: String,
     /// Si vrai, `save` ne fait rien (tests).
     #[serde(skip)]
     pub ephemeral: bool,
@@ -130,6 +135,8 @@ impl Default for Config {
             keyer: Keyer::IambicB,
             send_tolerance: Tolerance::Auto,
             sidetone: Sidetone::Computer,
+            callsign: String::new(),
+            ai_key: String::new(),
             ephemeral: false,
         }
     }
@@ -176,8 +183,86 @@ impl Config {
             if let Some(dir) = p.parent() {
                 fs::create_dir_all(dir)?;
             }
-            fs::write(p, toml::to_string_pretty(self)?)?;
+            write_private(&p, &toml::to_string_pretty(self)?)?;
         }
         Ok(())
+    }
+
+    /// Clé de l'API Claude : celle des réglages, sinon la variable
+    /// d'environnement `ANTHROPIC_API_KEY`.
+    pub fn api_key(&self) -> Option<String> {
+        let own = clean_key(&self.ai_key);
+        if !own.is_empty() {
+            return Some(own);
+        }
+        std::env::var(KEY_ENV).ok().map(|k| clean_key(&k)).filter(|k| !k.is_empty())
+    }
+
+    /// La clé utilisée vient-elle de l'environnement plutôt que des réglages ?
+    pub fn key_from_env(&self) -> bool {
+        clean_key(&self.ai_key).is_empty() && self.api_key().is_some()
+    }
+}
+
+pub const KEY_ENV: &str = "ANTHROPIC_API_KEY";
+
+/// Ne garde d'une clé que ses caractères imprimables, sans espaces ni
+/// guillemets : elle peut alors être passée telle quelle à `curl`.
+pub fn clean_key(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | '\'')).collect()
+}
+
+/// Écrit `text` dans un fichier lisible par son seul propriétaire : le
+/// fichier de réglages peut contenir une clé d'API.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        // Un fichier déjà là garde ses anciens droits : on les resserre.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(text.as_bytes())
+    }
+    #[cfg(not(unix))]
+    fs::write(path, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_cleaned_and_fall_back_to_nothing() {
+        assert_eq!(clean_key("  sk-ant-abc_123-XYZ \n"), "sk-ant-abc_123-XYZ");
+        assert_eq!(clean_key("sk\"ant\\'é key"), "skantkey");
+        let mut c = Config { ephemeral: true, ..Config::default() };
+        c.ai_key = " sk-ant-test ".into();
+        assert_eq!(c.api_key().as_deref(), Some("sk-ant-test"));
+        assert!(!c.key_from_env());
+    }
+
+    #[test]
+    fn old_config_files_still_load() {
+        let c: Config = toml::from_str("char_wpm = 18.0\n").unwrap();
+        assert_eq!(c.char_wpm, 18.0);
+        assert!(c.ai_key.is_empty() && c.callsign.is_empty());
+        let text = toml::to_string_pretty(&Config { ai_key: "k".into(), ..Config::default() }).unwrap();
+        assert!(text.contains("ai_key = \"k\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tita-cfg-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, "ai_key = \"secret\"\n").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ai_key = \"secret\"\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

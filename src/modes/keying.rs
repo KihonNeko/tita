@@ -272,14 +272,13 @@ impl Keying {
         if self.setup_due.is_some_and(|due| now >= due) {
             self.configure(ctx);
         }
-        if let Some(since) = self.dec.down_since() {
-            if now.saturating_duration_since(since) > STUCK_AFTER {
-                self.muted = self.held & SRC_SPACE != 0;
-                self.held = 0;
-                self.dec.cancel_key();
-                ctx.audio.set_key(false);
-                self.last_space = Some(now);
-            }
+        let stuck = self.dec.down_since().is_some_and(|since| now.saturating_duration_since(since) > STUCK_AFTER);
+        if stuck {
+            self.muted = self.held & SRC_SPACE != 0;
+            self.held = 0;
+            self.dec.cancel_key();
+            ctx.audio.set_key(false);
+            self.last_space = Some(now);
         }
     }
 
