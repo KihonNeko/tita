@@ -3,6 +3,7 @@
 pub mod discover;
 pub mod drill;
 pub mod flux;
+pub mod glossary;
 pub mod headcopy;
 pub mod koch;
 pub mod radio;

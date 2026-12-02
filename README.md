@@ -72,7 +72,7 @@ progress. Short sessions, several times a day, work best.
 | Stream          | Flux             | A continuous stream that never waits for you; speed adapts to your accuracy. |
 | Words           | Mots             | Common words (French or English) made only of the letters you know.          |
 | Head copy       | Copie de tête    | The whole word plays first, then you type it from memory.                    |
-| Radio           | Radio            | Callsigns, Q codes and abbreviations, simulated contacts.                    |
+| Radio           | Radio            | Callsigns, Q codes and abbreviations, simulated contacts, a glossary.        |
 | Sending         | Émission         | Send Morse with a key on a Vail adapter, or the keyboard; tita decodes it.   |
 | Statistics      | Statistiques     | Accuracy and reaction time per character, most frequent confusions.          |
 | Settings        | Réglages         | Language, speeds, tone, volume, session length, learning order.              |

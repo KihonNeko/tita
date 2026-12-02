@@ -98,6 +98,29 @@ pub fn abbreviations() -> &'static [(&'static str, &'static str)] {
     if crate::i18n::is_en() { ABBR_EN } else { ABBR_FR }
 }
 
+/// Famille d'une abréviation, pour le lexique. La table est rangée par
+/// famille : procédure d'abord, codes Q à la fin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbbrGroup {
+    /// Signaux qui règlent le déroulement de l'échange (CQ, DE, K, SK...).
+    Procedure,
+    /// Mots abrégés du trafic courant.
+    Common,
+    /// Codes Q : trois lettres commençant par Q.
+    QCode,
+}
+
+pub fn abbr_group(code: &str) -> AbbrGroup {
+    const PROCEDURE: &[&str] = &["CQ", "DE", "K", "KN", "AR", "SK", "BK", "AS", "BT", "R"];
+    if PROCEDURE.contains(&code) {
+        AbbrGroup::Procedure
+    } else if code.len() == 3 && code.starts_with('Q') {
+        AbbrGroup::QCode
+    } else {
+        AbbrGroup::Common
+    }
+}
+
 /// Mêmes codes, dans le même ordre, que `ABBR_EN`.
 static ABBR_FR: &[(&str, &str)] = &[
     ("CQ", "appel général à toutes les stations"),
@@ -107,6 +130,8 @@ static ABBR_FR: &[(&str, &str)] = &[
     ("AR", "fin de message"),
     ("SK", "fin du contact"),
     ("BK", "break, je te repasse la main"),
+    ("AS", "attends un instant"),
+    ("BT", "séparation entre deux sujets (signe =)"),
     ("R", "bien reçu"),
     ("73", "amitiés"),
     ("88", "bises"),
@@ -150,6 +175,31 @@ static ABBR_FR: &[(&str, &str)] = &[
     ("TX", "émetteur"),
     ("RX", "récepteur"),
     ("SRI", "désolé"),
+    ("C", "oui, correct"),
+    ("N", "non ; vaut aussi 9 dans un report"),
+    ("U", "toi"),
+    ("W", "watts"),
+    ("DR", "cher, chère"),
+    ("TKS", "merci"),
+    ("GB", "au revoir"),
+    ("GUD", "bon, bien"),
+    ("MNI", "beaucoup"),
+    ("HPE", "j'espère"),
+    ("SN", "bientôt"),
+    ("CPY", "copier, recevoir"),
+    ("BTU", "je te repasse la main"),
+    ("SIG", "signal"),
+    ("STN", "station"),
+    ("TEMP", "température"),
+    ("CONDX", "conditions de propagation"),
+    ("WKD", "contacté"),
+    ("NIL", "rien"),
+    ("CL", "je ferme ma station"),
+    ("TEST", "appel de concours"),
+    ("YRS", "années"),
+    ("XYL", "épouse"),
+    ("HAM", "radioamateur"),
+    ("LID", "mauvais opérateur"),
     ("QTH", "ma position est"),
     ("QRZ", "qui m'appelle"),
     ("QRM", "brouillage par d'autres stations"),
@@ -167,6 +217,8 @@ static ABBR_FR: &[(&str, &str)] = &[
     ("QSY", "changement de fréquence"),
     ("QRL", "la fréquence est occupée"),
     ("QRG", "fréquence exacte"),
+    ("QRU", "je n'ai plus rien pour toi"),
+    ("QSK", "je t'entends entre mes signaux"),
 ];
 
 /// Significations en anglais : mêmes codes, même ordre que `ABBR_FR`.
@@ -178,6 +230,8 @@ static ABBR_EN: &[(&str, &str)] = &[
     ("AR", "end of message"),
     ("SK", "end of contact"),
     ("BK", "break, back to you"),
+    ("AS", "wait a moment"),
+    ("BT", "separator between two topics (= sign)"),
     ("R", "received"),
     ("73", "best regards"),
     ("88", "love and kisses"),
@@ -221,6 +275,31 @@ static ABBR_EN: &[(&str, &str)] = &[
     ("TX", "transmitter"),
     ("RX", "receiver"),
     ("SRI", "sorry"),
+    ("C", "yes, correct"),
+    ("N", "no; also stands for 9 in a report"),
+    ("U", "you"),
+    ("W", "watts"),
+    ("DR", "dear"),
+    ("TKS", "thanks"),
+    ("GB", "goodbye"),
+    ("GUD", "good"),
+    ("MNI", "many"),
+    ("HPE", "hope"),
+    ("SN", "soon"),
+    ("CPY", "copy, receive"),
+    ("BTU", "back to you"),
+    ("SIG", "signal"),
+    ("STN", "station"),
+    ("TEMP", "temperature"),
+    ("CONDX", "propagation conditions"),
+    ("WKD", "worked, contacted"),
+    ("NIL", "nothing"),
+    ("CL", "closing down my station"),
+    ("TEST", "contest call"),
+    ("YRS", "years"),
+    ("XYL", "wife"),
+    ("HAM", "amateur radio operator"),
+    ("LID", "poor operator"),
     ("QTH", "my location is"),
     ("QRZ", "who is calling me"),
     ("QRM", "interference from other stations"),
@@ -238,6 +317,8 @@ static ABBR_EN: &[(&str, &str)] = &[
     ("QSY", "change of frequency"),
     ("QRL", "the frequency is in use"),
     ("QRG", "exact frequency"),
+    ("QRU", "I have nothing more for you"),
+    ("QSK", "I can hear you between my signals"),
 ];
 
 struct Country {
@@ -490,6 +571,18 @@ mod tests {
         assert_eq!(en[0], ("CQ", "general call to all stations"));
         assert_eq!(codes(en), codes(abbreviations()));
         assert_ne!(en[0].1, abbreviations()[0].1);
+    }
+
+    #[test]
+    fn abbreviation_groups_are_contiguous() {
+        let groups: Vec<AbbrGroup> = ABBR_FR.iter().map(|(c, _)| abbr_group(c)).collect();
+        let mut runs = groups.clone();
+        runs.dedup();
+        assert_eq!(runs, [AbbrGroup::Procedure, AbbrGroup::Common, AbbrGroup::QCode]);
+        assert_eq!(abbr_group("QRS"), AbbrGroup::QCode);
+        assert_eq!(abbr_group("KN"), AbbrGroup::Procedure);
+        assert_eq!(abbr_group("TNX"), AbbrGroup::Common);
+        assert!(groups.iter().filter(|g| **g == AbbrGroup::QCode).count() >= 15);
     }
 
     #[test]
