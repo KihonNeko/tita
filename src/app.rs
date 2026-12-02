@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::morse::Timing;
 use crate::stats::{self, Session, Stats};
 use crate::ui;
+use crate::update::Updates;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -15,6 +16,8 @@ pub struct Ctx {
     pub cfg: Config,
     pub stats: Stats,
     pub audio: Audio,
+    /// Mise à jour disponible, si la vérification en a trouvé une.
+    pub updates: Updates,
 }
 
 /// Bilan d'une session, à passer à `Ctx::finish`.
@@ -41,7 +44,7 @@ impl Ctx {
     pub fn test() -> Ctx {
         let cfg = Config { ephemeral: true, ..Config::default() };
         let stats = Stats { ephemeral: true, ..Stats::default() };
-        Ctx { cfg, stats, audio: Audio::new("none", 650.0, 0.0) }
+        Ctx { cfg, stats, audio: Audio::new("none", 650.0, 0.0), updates: Updates::default() }
     }
 
     pub fn timing(&self) -> Timing {

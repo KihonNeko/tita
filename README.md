@@ -32,6 +32,21 @@ Or build from source with [Rust](https://rustup.rs):
 cargo install --git https://github.com/KihonNeko/tita
 ```
 
+## Update
+
+Once a day at startup, tita asks GitHub whether a newer version exists. When
+there is one, the menu says so: press `u` to download and install it, then
+start tita again. Nothing is installed without you asking.
+
+```
+tita update               # same thing from the command line
+```
+
+The check can be turned off in **Settings → Check for updates**. It needs
+`curl` and `tar`, which Windows 10 and later, macOS and most Linux systems
+already have. If tita sits in a folder you cannot write to, update it the way
+you installed it.
+
 ## Use
 
 ```
@@ -125,6 +140,7 @@ Two learning orders are available in **Settings**: lessons by groups of letters
 ## Settings
 
 - **Interface language**: English or French.
+- **Check for updates**: look for a newer version at startup (default: yes).
 - **Character speed**: how fast each character is sent (default 20 wpm).
 - **Effective speed**: overall speed, set by the pauses (default 8 wpm).
   Raise it as you improve.

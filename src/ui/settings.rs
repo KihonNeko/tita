@@ -23,6 +23,7 @@ enum Item {
     Threshold,
     ShowPattern,
     Lang,
+    Updates,
     Unlocked,
 }
 
@@ -37,6 +38,7 @@ const ITEMS: &[Item] = &[
     Item::Threshold,
     Item::ShowPattern,
     Item::Lang,
+    Item::Updates,
     Item::Unlocked,
 ];
 
@@ -59,6 +61,7 @@ impl Item {
             Item::Threshold => t("Seuil de déblocage", "Unlock threshold"),
             Item::ShowPattern => t("Motif après une erreur", "Pattern after an error"),
             Item::Lang => t("Langue des mots", "Word list language"),
+            Item::Updates => t("Chercher les mises à jour", "Check for updates"),
             Item::Unlocked => t("Caractères débloqués", "Unlocked characters"),
         }
     }
@@ -123,6 +126,14 @@ impl Item {
                 "Langue des listes de mots utilisées dans les modes Mots et Copie de tête.",
                 "Language of the word lists used in the Words and Head copy modes.",
             ),
+            Item::Updates => t(
+                "Au lancement, au plus une fois par jour, tita demande à GitHub s'il existe une version \
+                 plus récente et l'annonce dans le menu. Rien n'est installé sans ton accord. \
+                 La commande « tita update » fait la même chose à la demande.",
+                "At startup, at most once a day, tita asks GitHub whether a newer version exists and \
+                 announces it in the menu. Nothing is installed without your consent. \
+                 The \"tita update\" command does the same on demand.",
+            ),
             Item::Unlocked => t(
                 "Nombre de caractères du parcours actif déjà débloqués. ← en retire un, → en ajoute un : \
                  utile si tu connais déjà une partie de l'alphabet.",
@@ -166,6 +177,7 @@ impl Settings {
                 if c.show_pattern_on_error { t("oui", "yes") } else { t("non", "no") }.to_string()
             }
             Item::Lang => lang_name(c.lang),
+            Item::Updates => if c.check_updates { t("oui", "yes") } else { t("non", "no") }.to_string(),
             Item::Unlocked => {
                 format!("{} / {}", ctx.stats.unlocked(c.track), c.track.order().len())
             }
@@ -226,6 +238,7 @@ impl Settings {
                     Lang::En => Lang::Fr,
                 }
             }
+            Item::Updates => c.check_updates = !c.check_updates,
             Item::Unlocked => {
                 let track = c.track;
                 let n = ctx.stats.unlocked(track) as i64 + dir as i64;

@@ -90,6 +90,8 @@ pub struct Config {
     pub ui_lang: Lang,
     /// "auto" ; sous Linux aussi "pw-cat" ou "aplay".
     pub backend: String,
+    /// Chercher une nouvelle version sur GitHub au lancement (une fois par jour).
+    pub check_updates: bool,
     /// Émission : type d'exercice.
     pub send_kind: SendKind,
     /// Émission : nombre d'exercices par session.
@@ -121,6 +123,7 @@ impl Default for Config {
             lang: Lang::Fr,
             ui_lang: Lang::Fr,
             backend: "auto".into(),
+            check_updates: true,
             send_kind: SendKind::Chars,
             send_count: 20,
             send_wpm: 20.0,

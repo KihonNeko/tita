@@ -4,6 +4,7 @@ pub mod menu;
 pub mod results;
 pub mod settings;
 pub mod stats_screen;
+pub mod update_screen;
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};

@@ -12,6 +12,7 @@ mod morse;
 mod picker;
 mod stats;
 mod ui;
+mod update;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -40,13 +41,30 @@ enum Cmd {
     },
     /// Print the Morse pattern of some text
     Show { text: Vec<String> },
+    /// Install the latest version from GitHub, if there is a newer one
+    Update,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = config::Config::load();
     i18n::set(cfg.ui_lang);
+    update::cleanup_old();
     match cli.cmd {
+        Some(Cmd::Update) => match update::check() {
+            Ok(None) => {
+                println!("{}", tr!("tita {} est à jour.", "tita {} is up to date.", update::CURRENT));
+                Ok(())
+            }
+            Ok(Some(release)) => {
+                let v = &release.version;
+                println!("tita {} → {v}", update::CURRENT);
+                update::install(&release).map_err(|e| anyhow::anyhow!("{}\n{}", e.message(), update::PAGE))?;
+                println!("{}", tr!("tita {v} est installé.", "tita {v} is installed."));
+                Ok(())
+            }
+            Err(e) => anyhow::bail!(e.message()),
+        },
         Some(Cmd::Show { text }) => {
             for c in text.join(" ").chars() {
                 match morse::pattern(c) {
@@ -79,7 +97,8 @@ fn main() -> Result<()> {
         }
         None => {
             let audio = audio::Audio::new(&cfg.backend, cfg.freq, cfg.volume);
-            let ctx = app::Ctx { cfg, stats: stats::Stats::load(), audio };
+            let updates = update::Updates::start(cfg.check_updates);
+            let ctx = app::Ctx { cfg, stats: stats::Stats::load(), audio, updates };
             app::run(ctx, Box::new(ui::menu::Menu::new()))
         }
     }
