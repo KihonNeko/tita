@@ -23,6 +23,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyboardEnhancementFlags, ModifierKeyCode, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
@@ -340,6 +341,20 @@ enum Row {
 
 const ROWS: &[Row] = &[Row::Kind, Row::Count, Row::Wpm, Row::Keyer, Row::Tolerance, Row::Sidetone];
 
+/// Sur mobile il n'y a pas d'adaptateur MIDI : ses deux réglages disparaissent.
+const TOUCH_ROWS: &[Row] = &[Row::Kind, Row::Count, Row::Wpm, Row::Tolerance];
+
+/// Lignes de l'écran de préparation.
+fn rows() -> &'static [Row] {
+    if ui::mobile() { TOUCH_ROWS } else { ROWS }
+}
+
+/// Type de manipulateur dont dépend la tolérance automatique. Au doigt, les
+/// éléments sont formés à la main, comme sur un manipulateur droit.
+fn keyer(ctx: &Ctx) -> Keyer {
+    if ui::mobile() { Keyer::Straight } else { ctx.cfg.keyer }
+}
+
 /// Élément suivant (ou précédent) d'une liste, en boucle.
 fn cycle<T: Copy + PartialEq>(all: &[T], cur: T, dir: i32) -> T {
     let i = all.iter().position(|x| *x == cur).unwrap_or(0) as i32;
@@ -372,6 +387,7 @@ impl Row {
             Row::Count => t("Nombre d'exercices", "Number of exercises"),
             Row::Wpm => t("Vitesse visée", "Target speed"),
             Row::Keyer => t("Manipulateur (adaptateur)", "Keyer (adapter)"),
+            Row::Tolerance if ui::mobile() => t("Tolérance", "Tolerance"),
             Row::Tolerance => t("Tolérance du décodeur", "Decoder tolerance"),
             Row::Sidetone => t("Retour sonore (adaptateur)", "Sidetone (adapter)"),
         }
@@ -391,7 +407,9 @@ impl Row {
             Row::Wpm => crate::tr!("{:.0} mots/min", "{:.0} wpm", send_wpm(ctx)),
             Row::Keyer => c.keyer.label().to_string(),
             Row::Tolerance => match c.send_tolerance {
-                Tolerance::Auto => format!("Auto ({})", tolerance_name(Tolerance::Auto.resolve(c.keyer)).to_lowercase()),
+                Tolerance::Auto => {
+                    format!("Auto ({})", tolerance_name(Tolerance::Auto.resolve(keyer(ctx))).to_lowercase())
+                }
                 other => tolerance_name(other).to_string(),
             },
             Row::Sidetone => match c.sidetone {
@@ -411,6 +429,26 @@ impl Row {
                 "Characters: one character at a time, among those you have unlocked. Words: common \
                  words made of these letters (groups of letters if there are too few). Free sending: \
                  key anything you like, it is all decoded.",
+            ),
+            Row::Count if ui::mobile() => t(
+                "La session s'arrête après ce nombre d'exercices et affiche le bilan. ‹ l'arrête avant.",
+                "The session stops after this many exercises and shows the summary. ‹ stops it earlier.",
+            ),
+            Row::Wpm if ui::mobile() => t(
+                "Vitesse des points et des traits : celle des petites touches, et celle qu'attend \
+                 le décodeur sur la grande. Commence lentement : émettre à 12 mots/min proprement \
+                 vaut mieux qu'à 20 en bafouillant.",
+                "Speed of the dots and dashes: what the small keys play, and what the decoder \
+                 expects on the big one. Start slowly: sending cleanly at 12 wpm beats stumbling \
+                 at 20.",
+            ),
+            Row::Tolerance if ui::mobile() => t(
+                "Silence à laisser pour qu'un caractère soit décodé, puis pour un espace. Souple : 5 \
+                 et 10 points. Standard : 3 et 7. Stricte : 2,5 et 6, au plus près du trafic réel. \
+                 Auto : souple, car on manipule ici à la main.",
+                "Silence to leave for a character to be decoded, then for a space. Relaxed: 5 and \
+                 10 dots. Standard: 3 and 7. Strict: 2.5 and 6, closest to on-air timing. Auto: \
+                 relaxed, as keying here is done by hand.",
             ),
             Row::Count => t(
                 "La session s'arrête après ce nombre d'exercices et affiche le bilan. Échap l'arrête avant.",
@@ -581,7 +619,7 @@ impl SendMode {
     fn rebuild(&mut self, ctx: &Ctx) {
         self.dit = 1.2 / send_wpm(ctx);
         self.dec = Decoder::new(Duration::from_secs_f32(self.dit));
-        let (char_gap, word_gap) = ctx.cfg.send_tolerance.gaps(ctx.cfg.keyer);
+        let (char_gap, word_gap) = ctx.cfg.send_tolerance.gaps(keyer(ctx));
         self.dec.set_gaps(char_gap, word_gap);
     }
 
@@ -834,7 +872,7 @@ impl SendMode {
     }
 
     fn setup_key(&mut self, key: KeyEvent, ctx: &mut Ctx, now: Instant) -> Nav {
-        let n = ROWS.len();
+        let n = rows().len();
         let dir = match key.code {
             KeyCode::Up => {
                 self.sel = (self.sel + n - 1) % n;
@@ -861,7 +899,7 @@ impl SendMode {
             KeyCode::Right => 1,
             _ => return Nav::Stay,
         };
-        let row = ROWS[self.sel.min(n - 1)];
+        let row = rows()[self.sel.min(n - 1)];
         row.adjust(dir, ctx);
         if matches!(row, Row::Wpm | Row::Keyer | Row::Tolerance) {
             // L'essai en bas de l'écran suit tout de suite les nouveaux réglages.
@@ -1003,8 +1041,20 @@ impl SendMode {
     /// Rappel des touches et des silences attendus, en bas d'écran.
     fn help_lines(&self, ctx: &Ctx, arrows: bool) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
+        let mobile = ui::mobile();
+        if mobile {
+            lines.push(Line::styled(
+                t(
+                    "Grande touche : appui court = point, long = trait. Petites touches : un point ou un trait à la fois.",
+                    "Big key: short press = dot, long press = dash. Small keys: one dot or one dash at a time.",
+                ),
+                dim(),
+            ));
+        }
         lines.push(Line::styled(
-            if arrows {
+            if mobile {
+                ""
+            } else if arrows {
                 t(
                     "Clavier :  .  j  ←  = point     -  k  →  = trait",
                     "Keyboard:  .  j  ←  = dot     -  k  →  = dash",
@@ -1015,7 +1065,9 @@ impl SendMode {
             dim(),
         ));
         lines.push(Line::styled(
-            if self.straight() {
+            if mobile {
+                ""
+            } else if self.straight() {
                 t(
                     "Espace ou Ctrl maintenu = manipulateur droit : appui court = point, long = trait.",
                     "Space or Ctrl held = straight key: short press = dot, long press = dash.",
@@ -1028,7 +1080,9 @@ impl SendMode {
             },
             dim(),
         ));
-        let (char_gap, word_gap) = ctx.cfg.send_tolerance.gaps(ctx.cfg.keyer);
+        // Sur mobile, les deux rappels du clavier n'ont pas lieu d'être.
+        lines.retain(|l| mobile.then(|| l.width() > 0).unwrap_or(true));
+        let (char_gap, word_gap) = ctx.cfg.send_tolerance.gaps(keyer(ctx));
         lines.push(Line::styled(
             crate::tr!(
                 "Un silence de {} points termine le caractère, {} points ajoutent un espace.",
@@ -1064,7 +1118,58 @@ impl SendMode {
         }
     }
 
+    /// Préparation sur mobile : une carte par réglage, puis de quoi essayer
+    /// les touches de manipulation avant de commencer.
+    fn draw_setup_touch(&self, f: &mut Frame, ctx: &Ctx) {
+        let area = ui::frame(
+            f,
+            t("Émission — préparation", "Sending — setup"),
+            &[
+                ("←→", t("modifier", "change")),
+                (t("Entrée", "Enter"), t("commencer", "start")),
+                (t("Échap", "Esc"), t("retour", "back")),
+            ],
+        );
+        let area = pads(f, area);
+        let rows = rows();
+        let current = rows[self.sel.min(rows.len() - 1)];
+        for (i, row) in rows.iter().enumerate() {
+            let y = area.y + 2 * i as u16;
+            if y >= area.y + area.height {
+                break;
+            }
+            let selected = *row == current;
+            let rect = ui::card(f, area, y, 1, i, selected);
+            let value = row.value(ctx);
+            let (label, value) = if selected {
+                (Span::styled(row.label(), bold(Color::White)), Span::styled(format!("◀ {value} ▶"), bold(ui::ACCENT)))
+            } else {
+                (Span::raw(row.label()), Span::styled(value, dim()))
+            };
+            f.render_widget(Paragraph::new(ui::split_line(label, value, rect.width)), rect);
+        }
+        let used = (2 * rows.len() as u16).min(area.height);
+        let rest = Rect { y: area.y + used, height: area.height - used, ..area };
+        let lines = vec![
+            Line::styled(current.help(), dim()),
+            Line::raw(""),
+            Line::styled(
+                t("Essai : manipule avant de commencer.", "Try it: key something before you start."),
+                dim(),
+            ),
+            self.input_line(),
+            Line::from(vec![
+                Span::styled(t("Décodé     ", "Decoded    "), dim()),
+                self.free_tail((area.width as usize).saturating_sub(12)),
+            ]),
+        ];
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rest);
+    }
+
     fn draw_setup(&self, f: &mut Frame, ctx: &Ctx) {
+        if ui::mobile() {
+            return self.draw_setup_touch(f, ctx);
+        }
         let area = ui::frame(
             f,
             t("Émission — préparation", "Sending — setup"),
@@ -1129,9 +1234,13 @@ impl SendMode {
             SendKind::Words => t("Émission — mots", "Sending — words"),
             SendKind::Free => t("Émission — libre", "Sending — free"),
         };
-        let area = ui::frame(f, title, &hints);
-
-        let mut lines: Vec<Line> = vec![self.adapter_line(), Line::raw("")];
+        let mut area = ui::frame(f, title, &hints);
+        let mut lines: Vec<Line> = Vec::new();
+        if ui::mobile() {
+            area = pads(f, area);
+        } else {
+            lines.extend([self.adapter_line(), Line::raw("")]);
+        }
         if free {
             lines.push(Line::styled(
                 t("Manipule ce que tu veux : tout est décodé ici.", "Key anything you like: it is all decoded here."),
@@ -1144,13 +1253,15 @@ impl SendMode {
             lines.push(self.input_line());
         } else {
             let count = ctx.cfg.send_count.max(1);
-            lines.push(Line::from(vec![
-                Span::styled(t("Émets le texte affiché.", "Send the text shown."), dim()),
-                Span::styled(
-                    crate::tr!("   Exercice {} / {count}", "   Exercise {} / {count}", (self.done + 1).min(count)),
-                    dim(),
-                ),
-            ]));
+            let goal = Span::styled(t("Émets le texte affiché.", "Send the text shown."), dim());
+            let step = crate::tr!("Exercice {} / {count}", "Exercise {} / {count}", (self.done + 1).min(count));
+            if ui::mobile() {
+                // Étroit : le compteur d'abord, sur sa propre ligne.
+                lines.push(Line::styled(step, bold(Color::White)));
+                lines.push(Line::from(goal));
+            } else {
+                lines.push(Line::from(vec![goal, Span::styled(format!("   {step}"), dim())]));
+            }
             lines.push(Line::raw(""));
             let pos = self.results.len();
             let mut top = vec![Span::styled(t("À émettre  ", "To send    "), dim())];
@@ -1237,9 +1348,10 @@ impl Screen for SendMode {
         ctx.apply_audio();
         self.rebuild(ctx);
         if self.releases.is_none() {
-            self.releases = Some(probe_releases());
+            // Au doigt, appui et relâchement sont toujours connus.
+            self.releases = Some(ui::mobile() || probe_releases());
         }
-        if self.straight() && !self.pushed && !cfg!(test) {
+        if self.straight() && !self.pushed && !cfg!(test) && !ui::mobile() {
             // Toutes les touches en séquences d'échappement : c'est ce qui fait
             // apparaître Ctrl seul, donc l'adaptateur en mode clavier. Les
             // touches alternatives gardent « . » lisible quand il demande Maj.
@@ -1253,7 +1365,7 @@ impl Screen for SendMode {
                 self.releases = Some(false);
             }
         }
-        if self.midi.is_none() && !cfg!(test) {
+        if self.midi.is_none() && !cfg!(test) && !ui::mobile() {
             let m = Midi::start();
             m.configure(Self::adapter_setup(ctx));
             self.midi = Some(m);
@@ -1282,12 +1394,41 @@ impl Screen for SendMode {
         self.tick(ctx, Instant::now())
     }
 
+    fn on_item(&mut self, index: usize, _ctx: &mut Ctx) -> Nav {
+        if self.phase == Phase::Setup && index < rows().len() {
+            self.sel = index;
+        }
+        Nav::Stay
+    }
+
     fn draw(&mut self, f: &mut Frame, ctx: &Ctx) {
         match self.phase {
             Phase::Setup => self.draw_setup(f, ctx),
             Phase::Run => self.draw_run(f, ctx),
         }
     }
+}
+
+/// Sur mobile : les manipulateurs tactiles, en bas de `area`. Deux petites
+/// touches (point, trait) et, sous le pouce, le manipulateur droit. Renvoie
+/// la place qui reste au-dessus.
+fn pads(f: &mut Frame, area: Rect) -> Rect {
+    const SMALL: u16 = 4;
+    let big = (area.height / 4).clamp(4, 8);
+    let h = SMALL + 1 + big;
+    if area.height < h + 4 {
+        return area;
+    }
+    let full = f.area();
+    let top = area.y + area.height - h;
+    let half = full.width.saturating_sub(3) / 2;
+    let dot = Rect { x: full.x + 1, y: top, width: half, height: SMALL };
+    let dash = Rect { x: full.x + 2 + half, ..dot };
+    let key = Rect { x: full.x + 1, y: top + SMALL + 1, width: full.width.saturating_sub(2), height: big };
+    ui::button(f, dot, t("·  point", "·  dot"), KeyCode::Char('.'), ui::Face::Solid);
+    ui::button(f, dash, t("−  trait", "−  dash"), KeyCode::Char('-'), ui::Face::Solid);
+    ui::button(f, key, t("MANIPULATEUR", "STRAIGHT KEY"), KeyCode::Char(' '), ui::Face::Accent);
+    Rect { height: area.height - h - 1, ..area }
 }
 
 impl SendMode {

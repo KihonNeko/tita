@@ -6,6 +6,7 @@ use crate::curriculum::Track;
 use crate::i18n::t;
 use crate::ui::{self, bold, dim};
 use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
@@ -125,6 +126,12 @@ impl Item {
             Item::Lang => t(
                 "Langue des listes de mots utilisées dans les modes Mots et Copie de tête.",
                 "Language of the word lists used in the Words and Head copy modes.",
+            ),
+            Item::Updates if ui::mobile() => t(
+                "Au lancement, au plus une fois par jour, tita demande à GitHub s'il existe une version \
+                 plus récente et l'annonce dans le menu. Rien n'est installé sans ton accord.",
+                "At startup, at most once a day, tita asks GitHub whether a newer version exists and \
+                 announces it in the menu. Nothing is installed without your consent.",
             ),
             Item::Updates => t(
                 "Au lancement, au plus une fois par jour, tita demande à GitHub s'il existe une version \
@@ -290,22 +297,44 @@ impl Screen for Settings {
         Nav::Stay
     }
 
+    fn on_item(&mut self, index: usize, _ctx: &mut Ctx) -> Nav {
+        if index < ITEMS.len() {
+            self.sel = index;
+        }
+        Nav::Stay
+    }
+
     fn draw(&mut self, f: &mut Frame, ctx: &Ctx) {
-        let area = ui::frame(
-            f,
-            t("Réglages", "Settings"),
-            &[
-                ("↑↓", t("choisir", "select")),
-                ("←→", t("modifier", "change")),
-                (t("Espace", "Space"), t("tester le son", "test the sound")),
-                (t("Échap", "Esc"), t("enregistrer et revenir", "save and go back")),
-            ],
-        );
+        let mut hints = vec![
+            ("←→", t("modifier", "change")),
+            (t("Espace", "Space"), t("tester le son", "test the sound")),
+            (t("Échap", "Esc"), t("enregistrer et revenir", "save and go back")),
+        ];
+        if !ui::mobile() {
+            // Sur mobile on choisit un réglage en le touchant.
+            hints.insert(0, ("↑↓", t("choisir", "select")));
+        }
+        let area = ui::frame(f, t("Réglages", "Settings"), &hints);
         let current = self.item();
+        let mobile = ui::mobile();
         let mut lines: Vec<Line> = Vec::new();
-        for item in ITEMS {
+        for (i, item) in ITEMS.iter().enumerate() {
             let selected = *item == current;
             let value = Self::value(*item, ctx);
+            if mobile {
+                // Une carte par réglage : nom à gauche, valeur à droite.
+                let y = area.y + 2 * i as u16;
+                if y < area.y + area.height {
+                    let row = ui::card(f, area, y, 1, i, selected);
+                    let (label, value) = if selected {
+                        (Span::styled(item.label(), bold(Color::White)), Span::styled(format!("◀ {value} ▶"), bold(ui::ACCENT)))
+                    } else {
+                        (Span::raw(item.label()), Span::styled(value, dim()))
+                    };
+                    f.render_widget(Paragraph::new(ui::split_line(label, value, row.width)), row);
+                }
+                continue;
+            }
             let label = format!("{:<26}", item.label());
             if selected {
                 lines.push(Line::from(vec![
@@ -330,7 +359,9 @@ impl Screen for Settings {
         let unlocked = ctx.stats.unlocked(track);
         let order = track.order();
         let per_line = ((area.width as usize).saturating_sub(5) / 2).max(1);
-        for (row, chunk) in order.chunks(per_line).enumerate() {
+        // Sur mobile la place est comptée : la liste n'apparaît que sur son réglage.
+        let show_list = !mobile || current == Item::Unlocked;
+        for (row, chunk) in order.chunks(per_line).enumerate().filter(|_| show_list) {
             let mut spans = vec![Span::raw("     ")];
             for (j, c) in chunk.iter().enumerate() {
                 let i = row * per_line + j;
@@ -344,7 +375,9 @@ impl Screen for Settings {
             }
             lines.push(Line::from(spans));
         }
-        lines.push(Line::raw(""));
+        if !mobile || show_list {
+            lines.push(Line::raw(""));
+        }
         lines.push(Line::styled(current.help(), dim()));
         if !ctx.audio.available {
             lines.push(Line::styled(
@@ -352,7 +385,10 @@ impl Screen for Settings {
                 bold(ui::ERR),
             ));
         }
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        // Sur mobile, les cartes des réglages occupent le haut de la zone.
+        let used = if mobile { (2 * ITEMS.len() as u16).min(area.height) } else { 0 };
+        let rest = Rect { y: area.y + used, height: area.height - used, ..area };
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rest);
     }
 }
 

@@ -26,11 +26,19 @@ pub struct UpdateScreen {
     release: Release,
     state: State,
     install: Installer,
+    /// L'installation est confiée au système (Android) : le téléchargement
+    /// s'ouvre ailleurs, et c'est l'utilisateur qui lance l'installation.
+    handed_off: bool,
 }
 
 impl UpdateScreen {
     pub fn new(release: Release) -> Self {
-        UpdateScreen { release, state: State::Confirm, install: update::install }
+        UpdateScreen {
+            release,
+            state: State::Confirm,
+            install: update::install,
+            handed_off: update::handed_off(),
+        }
     }
 }
 
@@ -48,6 +56,8 @@ impl Screen for UpdateScreen {
             }
             // Le téléchargement en cours va à son terme : on ne sort pas au milieu.
             (State::Working(_), _) => Nav::Stay,
+            // Remis au système : rien n'a encore changé, on continue.
+            (State::Done, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) if self.handed_off => Nav::Back,
             // Installé : l'ancien programme tourne encore, il faut relancer.
             (State::Done, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) => Nav::Quit,
             (State::Confirm | State::Failed(_), KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) => Nav::Back,
@@ -59,7 +69,11 @@ impl Screen for UpdateScreen {
         if let State::Working(rx) = &self.state {
             match rx.try_recv() {
                 Ok(Ok(())) => {
-                    ctx.updates.available = None;
+                    // Remise au système : tant que rien n'est installé, la
+                    // mise à jour reste proposée.
+                    if !self.handed_off {
+                        ctx.updates.available = None;
+                    }
                     self.state = State::Done;
                 }
                 Ok(Err(e)) => self.state = State::Failed(e),
@@ -77,6 +91,7 @@ impl Screen for UpdateScreen {
                 (t("Échap", "Esc"), t("retour", "back")),
             ],
             State::Working(_) => vec![],
+            State::Done if self.handed_off => vec![(t("Entrée", "Enter"), t("retour", "back"))],
             State::Done => vec![(t("Entrée", "Enter"), t("quitter", "quit"))],
             State::Failed(_) => vec![(t("Entrée", "Enter"), t("retour", "back"))],
         };
@@ -88,10 +103,17 @@ impl Screen for UpdateScreen {
         ];
         match &self.state {
             State::Confirm => {
-                lines.push(Line::raw(tr!(
-                    "La version {v} est téléchargée depuis GitHub et remplace ce programme.",
-                    "Version {v} is downloaded from GitHub and replaces this program."
-                )));
+                lines.push(Line::raw(if self.handed_off {
+                    tr!(
+                        "La version {v} est téléchargée depuis GitHub par ton navigateur. Ouvre ensuite le fichier téléchargé : Android propose de mettre l'application à jour.",
+                        "Version {v} is downloaded from GitHub by your browser. Then open the downloaded file: Android offers to update the app."
+                    )
+                } else {
+                    tr!(
+                        "La version {v} est téléchargée depuis GitHub et remplace ce programme.",
+                        "Version {v} is downloaded from GitHub and replaces this program."
+                    )
+                }));
                 lines.push(Line::raw(t(
                     "Tes réglages et ta progression ne sont pas touchés.",
                     "Your settings and progress are not touched.",
@@ -101,6 +123,16 @@ impl Screen for UpdateScreen {
             }
             State::Working(_) => {
                 lines.push(Line::styled(t("Téléchargement…", "Downloading…"), bold(ui::ACCENT)));
+            }
+            State::Done if self.handed_off => {
+                lines.push(Line::styled(
+                    t("Le téléchargement est lancé.", "The download has started."),
+                    bold(ui::OK),
+                ));
+                lines.push(Line::raw(t(
+                    "Quand il est fini, ouvre le fichier depuis la notification ou le dossier Téléchargements, puis accepte l'installation.",
+                    "When it is done, open the file from the notification or the Downloads folder, then accept the installation.",
+                )));
             }
             State::Done => {
                 lines.push(Line::styled(
@@ -139,7 +171,25 @@ mod tests {
 
     fn screen(install: Installer) -> UpdateScreen {
         let release = Release { version: "9.9.9".into(), url: "https://github.com/x/tita.zip".into() };
-        UpdateScreen { release, state: State::Confirm, install }
+        UpdateScreen { release, state: State::Confirm, install, handed_off: false }
+    }
+
+    #[test]
+    fn a_handed_off_install_keeps_running_and_keeps_offering_the_update() {
+        let mut ctx = Ctx::test();
+        ctx.updates.available = Some(Release { version: "9.9.9".into(), url: String::new() });
+        let mut s = screen(|_| Ok(()));
+        s.handed_off = true;
+        let out = render_to_string(&mut s, &ctx, 90, 20);
+        assert!(out.contains("navigateur") && !out.contains("remplace ce programme"), "{out}");
+        s.on_key(k(KeyCode::Enter), &mut ctx);
+        settle(&mut s, &mut ctx);
+        assert!(matches!(s.state, State::Done));
+        let out = render_to_string(&mut s, &ctx, 90, 20);
+        assert!(out.contains("téléchargement est lancé") && !out.contains("Relance"), "{out}");
+        // Rien n'est encore installé : l'appli continue et repropose la mise à jour.
+        assert!(ctx.updates.available.is_some());
+        assert!(matches!(s.on_key(k(KeyCode::Enter), &mut ctx), Nav::Back));
     }
 
     /// Laisse le thread d'installation finir.

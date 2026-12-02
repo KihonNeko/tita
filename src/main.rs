@@ -1,18 +1,6 @@
 //! tita — apprendre le Morse à l'oreille, dans le terminal.
 
-mod app;
-mod audio;
-mod config;
-mod curriculum;
-mod data;
-mod i18n;
-mod midi;
-mod modes;
-mod morse;
-mod picker;
-mod stats;
-mod ui;
-mod update;
+use tita::{app, audio, config, i18n, morse, stats, tr, ui, update};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -68,7 +56,7 @@ fn main() -> Result<()> {
         Some(Cmd::Show { text }) => {
             for c in text.join(" ").chars() {
                 match morse::pattern(c) {
-                    Some(p) => println!("{}  {}", crate::morse::up(c), p),
+                    Some(p) => println!("{}  {}", morse::up(c), p),
                     None => println!(),
                 }
             }

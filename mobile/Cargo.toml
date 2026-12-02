@@ -1,0 +1,24 @@
+[package]
+name = "tita-mobile"
+version = "0.4.0"
+edition = "2024"
+publish = false
+description = "tita on Android: the terminal interface, drawn in pixels and driven by touch"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tita = { path = ".." }
+fontdue = "0.9"
+log = "0.4"
+softbuffer = "0.4"
+winit = { version = "0.30", features = ["android-native-activity"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+jni = "0.22"
+ndk-context = "0.1"
+
+[dev-dependencies]
+png = "0.17"

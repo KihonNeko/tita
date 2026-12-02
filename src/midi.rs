@@ -15,6 +15,7 @@
 //! - Linux : lecture/écriture directe de `/dev/snd/midiC*D*` (ALSA rawmidi),
 //!   sans dépendance de compilation.
 //! - Windows / macOS : `midir`.
+//! - Android : rien (l'adaptateur y fonctionne en mode clavier).
 
 use crate::i18n::t;
 use serde::{Deserialize, Serialize};
@@ -559,7 +560,40 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "android")]
+mod platform {
+    //! Pas de MIDI sur Android pour l'instant : l'adaptateur y reste en mode
+    //! clavier, et ses touches Ctrl manipulent comme sur un ordinateur.
+
+    use super::{Backend, Found, Msg, Port};
+    use std::sync::mpsc::Sender;
+
+    pub struct Nothing;
+
+    pub fn backend() -> Nothing {
+        Nothing
+    }
+
+    impl Backend for Nothing {
+        type Port = Nothing;
+
+        fn scan(&mut self) -> Vec<Found> {
+            Vec::new()
+        }
+
+        fn open(&mut self, _found: &Found, _tx: Sender<Msg>) -> Option<Nothing> {
+            None
+        }
+    }
+
+    impl Port for Nothing {
+        fn send(&mut self, _bytes: &[u8]) -> bool {
+            false
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod platform {
     //! CoreMIDI / WinMM via `midir`.
 

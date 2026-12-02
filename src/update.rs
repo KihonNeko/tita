@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::OnceLock;
 use std::thread;
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -41,6 +42,8 @@ pub enum Error {
     Version(String),
     /// L'exécutable en place n'a pas pu être remplacé.
     Replace(String),
+    /// Le système n'a pas pu prendre le téléchargement en charge.
+    Handoff,
 }
 
 impl Error {
@@ -66,12 +69,45 @@ impl Error {
                 "Impossible de remplacer le programme : {detail}",
                 "Could not replace the program: {detail}"
             ),
+            Error::Handoff => crate::tr!(
+                "Impossible d'ouvrir le téléchargement (pas de navigateur ?).",
+                "Could not open the download (no browser?)."
+            ),
         }
     }
 }
 
+/// Ce que fournit une plateforme où `curl`, `tar` et le remplacement de
+/// l'exécutable n'ont pas de sens (Android) : elle va chercher la réponse de
+/// GitHub elle-même, et confie l'installation au système.
+pub struct Platform {
+    /// Fin du nom du fichier publié pour cette plateforme.
+    pub asset_suffix: &'static str,
+    /// Renvoie le texte servi à cette adresse.
+    pub fetch: fn(&str) -> Result<String, Error>,
+    /// Remet la publication au système, qui la télécharge et l'installe.
+    pub install: fn(&Release) -> Result<(), Error>,
+}
+
+static PLATFORM: OnceLock<Platform> = OnceLock::new();
+
+/// À appeler une fois, avant toute vérification.
+pub fn set_platform(platform: Platform) {
+    let _ = PLATFORM.set(platform);
+}
+
+/// Vrai si l'installation est confiée au système : le programme n'est pas
+/// remplacé sur place, et il n'y a rien à relancer tant que l'utilisateur
+/// n'a pas ouvert le fichier téléchargé.
+pub fn handed_off() -> bool {
+    PLATFORM.get().is_some()
+}
+
 /// Fin du nom de l'archive publiée pour ce système (voir `release.yml`).
 fn asset_suffix() -> Option<&'static str> {
+    if let Some(p) = PLATFORM.get() {
+        return Some(p.asset_suffix);
+    }
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("linux-x86_64.tar.gz"),
         ("macos", "aarch64") => Some("macos-arm64.tar.gz"),
@@ -144,6 +180,9 @@ fn quiet(mut c: Command) -> Command {
 
 /// Cherche la dernière publication. `Ok(None)` : tita est à jour.
 pub fn check() -> Result<Option<Release>, Error> {
+    if let Some(p) = PLATFORM.get() {
+        return parse_release(&(p.fetch)(LATEST)?, CURRENT, Some(p.asset_suffix));
+    }
     let out = tool("curl")
         .args(["-fsSL", "--max-time", "10", "-H", "Accept: application/vnd.github+json", LATEST])
         .output()
@@ -159,6 +198,9 @@ pub fn check() -> Result<Option<Release>, Error> {
 pub fn install(rel: &Release) -> Result<(), Error> {
     if !rel.url.starts_with(DOWNLOADS) {
         return Err(Error::NoBuild);
+    }
+    if let Some(p) = PLATFORM.get() {
+        return (p.install)(rel);
     }
     let exe = std::env::current_exe()
         .and_then(fs::canonicalize)
@@ -257,7 +299,7 @@ struct Cache {
 
 impl Cache {
     fn path() -> Option<PathBuf> {
-        config::dirs().map(|d| d.data_dir().join("update.json"))
+        config::data_file("update.json")
     }
 
     fn load() -> Cache {

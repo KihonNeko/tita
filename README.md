@@ -32,6 +32,31 @@ Or build from source with [Rust](https://rustup.rs):
 cargo install --git https://github.com/KihonNeko/tita
 ```
 
+### Android
+
+The same interface runs on Android (8.0 or later), drawn as a character grid
+and driven by touch: tappable lists, an on-screen keyboard that grows with the
+characters you unlock, and keying pads for the sending mode. A Vail adapter
+plugged into the phone works as a straight key (it stays in keyboard mode:
+MIDI is not used on Android).
+
+Download `tita-…-android.apk` from the
+[releases page](https://github.com/KihonNeko/tita/releases) and open it on your
+phone; Android asks once for permission to install apps from that source.
+Wired headphones or the phone speaker work best: Bluetooth adds a delay that
+skews reaction times and makes the sending mode hard to use.
+
+To build it yourself, with the Android SDK and NDK installed:
+
+```
+rustup target add aarch64-linux-android armv7-linux-androideabi
+ANDROID_HOME=/path/to/sdk mobile/build-apk.sh    # -> target/apk/tita.apk
+```
+
+To try the phone layout on a computer,
+`cargo run -p tita-mobile --example preview` opens a phone-sized window where
+the mouse stands in for a finger.
+
 ## Update
 
 Once a day at startup, tita asks GitHub whether a newer version exists. When
@@ -46,6 +71,13 @@ The check can be turned off in **Settings → Check for updates**. It needs
 `curl` and `tar`, which Windows 10 and later, macOS and most Linux systems
 already have. If tita sits in a folder you cannot write to, update it the way
 you installed it.
+
+On Android the menu shows the same notice: tap it, and your browser downloads
+the new APK. Open the downloaded file and Android updates the app in place,
+keeping your settings and progress. This works between published releases,
+which are all signed with the same key; a build taken from the
+`android-preview` pre-release may be signed differently and has to be
+uninstalled first.
 
 ## Use
 
@@ -149,4 +181,5 @@ Two learning orders are available in **Settings**: lessons by groups of letters
   list.
 
 Settings and progress are stored in your user config and data folders
-(`~/.config/tita` and `~/.local/share/tita` on Linux).
+(`~/.config/tita` and `~/.local/share/tita` on Linux). On Android they
+live in the app's private storage and go away if you uninstall it.
