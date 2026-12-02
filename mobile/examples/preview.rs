@@ -143,6 +143,23 @@ fn shots(dir: &Path, w: usize, h: usize, scale: f32, en: bool) -> Result<(), Box
         ),
         ("12-sending-setup", scene(Box::new(modes::send::SendMode::new()), 10, true, en), keys(vec![KeyCode::Down; 2])),
         ("12b-sending", scene(Box::new(modes::send::SendMode::new()), 10, true, en), keys(vec![KeyCode::Enter])),
+        ("19-glossary", scene(Box::new(modes::glossary::Glossary::new()), 10, true, en), keys(chars("QR"))),
+        (
+            "20-live",
+            scene(Box::new(modes::radio::Radio::new()), 62, true, en),
+            Box::new(|v: &mut View| {
+                for _ in 0..3 {
+                    v.shell.key(key(KeyCode::Down));
+                }
+                v.shell.key(key(KeyCode::Enter));
+            }),
+        ),
+        ("21-radio", scene(Box::new(modes::radio::Radio::new()), 62, true, en), none()),
+        (
+            "22-callsign",
+            scene(Box::new(ui::settings::Settings::new()), 10, true, en),
+            keys([vec![KeyCode::Down; 11], vec![KeyCode::Enter], chars("F4X")].concat()),
+        ),
         (
             "17-update-menu",
             scene(Box::new(ui::menu::Menu::new()), 10, true, en),

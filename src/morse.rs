@@ -42,6 +42,19 @@ pub fn meaning(c: char) -> Option<&'static str> {
     })
 }
 
+/// Caractère de la table qui porte le signal spécial `code` : ces signaux se
+/// manipulent d'un seul tenant, sans silence entre les lettres (AR, pas A R).
+pub fn prosign(code: &str) -> Option<char> {
+    Some(match code {
+        "AR" => '+',
+        "BT" => '=',
+        "KN" => '(',
+        "AS" => '&',
+        "SK" => '>',
+        _ => return None,
+    })
+}
+
 /// Motif d'un caractère (insensible à la casse), `None` si inconnu.
 pub fn pattern(c: char) -> Option<&'static str> {
     let c = up(c);
@@ -193,6 +206,12 @@ mod tests {
         assert_eq!(decode("...---..."), Some('*'));
         assert!(meaning('>').unwrap().contains("SK"));
         assert!(meaning('E').is_none());
+        // Chaque signal spécial nommé renvoie au caractère qui porte ce nom.
+        for code in ["AR", "BT", "KN", "AS", "SK"] {
+            let c = prosign(code).unwrap();
+            assert!(pattern(c).is_some() && meaning(c).unwrap().starts_with(code), "{code}");
+        }
+        assert_eq!(prosign("TU"), None);
         let mut s = crate::stats::Stats::default();
         s.record('É', Some('é'), None);
         assert_eq!(s.char('é').unwrap().correct, 1);

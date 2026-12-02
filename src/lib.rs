@@ -4,6 +4,7 @@
 //! servent : le binaire `tita` (terminal) et `tita-mobile` (Android, même
 //! grille de caractères dessinée en pixels et pilotée au doigt).
 
+pub mod ai;
 pub mod app;
 pub mod audio;
 pub mod config;
