@@ -62,7 +62,13 @@ fn key_code(key: &Key, location: KeyLocation) -> Option<KeyCode> {
             NamedKey::PageDown => KeyCode::PageDown,
             _ => return None,
         },
-        Key::Character(s) => KeyCode::Char(s.chars().next()?),
+        // Android donne ces touches d'un clavier physique comme des caractères.
+        Key::Character(s) => match s.chars().next()? {
+            '\n' | '\r' => KeyCode::Enter,
+            '\t' => KeyCode::Tab,
+            '\u{8}' => KeyCode::Backspace,
+            c => KeyCode::Char(c),
+        },
         _ => return None,
     })
 }
@@ -246,5 +252,21 @@ pub fn run(event_loop: EventLoop<()>, size: Option<(u32, u32)>) {
     };
     if let Err(e) = event_loop.run_app(&mut app) {
         log::error!("boucle d'événements : {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_keyboards_send_enter_as_a_character() {
+        let code = |key: Key| key_code(&key, KeyLocation::Standard);
+        assert_eq!(code(Key::Character("\n".into())), Some(KeyCode::Enter));
+        assert_eq!(code(Key::Named(NamedKey::Enter)), Some(KeyCode::Enter));
+        assert_eq!(code(Key::Character("\t".into())), Some(KeyCode::Tab));
+        assert_eq!(code(Key::Character(" ".into())), Some(KeyCode::Char(' ')));
+        assert_eq!(code(Key::Character("e".into())), Some(KeyCode::Char('e')));
+        assert_eq!(code(Key::Named(NamedKey::BrowserBack)), Some(KeyCode::Esc));
     }
 }
