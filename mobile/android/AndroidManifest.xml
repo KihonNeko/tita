@@ -8,6 +8,10 @@
     <!-- Only to ask GitHub, once a day, whether a newer version exists. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- A Vail adapter over USB, on devices that support MIDI. No permission. -->
+    <uses-feature android:name="android.software.midi" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+
     <application
         android:label="tita"
         android:icon="@mipmap/ic_launcher"

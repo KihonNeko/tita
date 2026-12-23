@@ -99,8 +99,24 @@ impl Keying {
     pub fn rebuild(&mut self, ctx: &Ctx) {
         self.dit = 1.2 / send_wpm(ctx);
         self.dec = Decoder::new(Duration::from_secs_f32(self.dit));
-        let (char_gap, word_gap) = ctx.cfg.send_tolerance.gaps(keyer(ctx));
+        self.apply_gaps(ctx);
+    }
+
+    fn apply_gaps(&mut self, ctx: &Ctx) {
+        let (char_gap, word_gap) = ctx.cfg.send_tolerance.gaps(self.keyer(ctx));
         self.dec.set_gaps(char_gap, word_gap);
+    }
+
+    /// Manipule-t-on avec les touches de l'écran ? Sur mobile, tant qu'aucun
+    /// adaptateur n'est relié ; jamais dans le terminal.
+    pub fn touch(&self) -> bool {
+        ui::mobile() && self.adapter.is_none()
+    }
+
+    /// Type de manipulateur dont dépend la tolérance automatique. Au doigt,
+    /// les éléments sont formés à la main, comme sur un manipulateur droit.
+    pub fn keyer(&self, ctx: &Ctx) -> Keyer {
+        if self.touch() { Keyer::Straight } else { ctx.cfg.keyer }
     }
 
     /// Coupe tout son et oublie les appuis en cours.
@@ -143,11 +159,34 @@ impl Keying {
                 self.releases = Some(false);
             }
         }
-        if self.midi.is_none() && !cfg!(test) && !ui::mobile() {
+        self.connect(ctx);
+    }
+
+    /// Lance la recherche de l'adaptateur, si ce n'est pas déjà fait.
+    fn connect(&mut self, ctx: &Ctx) {
+        if self.midi.is_none() && !cfg!(test) {
             let m = Midi::start();
             m.configure(Self::adapter_setup(ctx));
             self.midi = Some(m);
         }
+    }
+
+    /// Rend l'adaptateur comme au branchement (mode clavier, buzzer actif).
+    fn disconnect(&mut self) {
+        self.midi = None;
+        self.adapter = None;
+        self.blocked = None;
+    }
+
+    /// L'application passe en arrière-plan : une autre peut vouloir l'adaptateur.
+    pub fn pause(&mut self, ctx: &Ctx) {
+        self.silence(ctx);
+        self.disconnect();
+        self.apply_gaps(ctx);
+    }
+
+    pub fn resume(&mut self, ctx: &Ctx) {
+        self.connect(ctx);
     }
 
     /// À la fermeture : silence, clavier normal, adaptateur rendu comme au
@@ -155,9 +194,7 @@ impl Keying {
     pub fn leave(&mut self, ctx: &mut Ctx) {
         self.silence(ctx);
         self.pop_flags();
-        self.midi = None;
-        self.adapter = None;
-        self.blocked = None;
+        self.disconnect();
     }
 
     /// Point ou trait tout fait (deux touches, ou palettes brutes de l'adaptateur).
@@ -209,11 +246,13 @@ impl Keying {
             midi::Event::Up(name) => {
                 self.adapter = Some(name);
                 self.blocked = None;
+                self.apply_gaps(ctx);
             }
             midi::Event::Blocked(name) => self.blocked = Some(name),
             midi::Event::Down => {
                 self.adapter = None;
                 self.key_up(SRC_MIDI, ctx, now);
+                self.apply_gaps(ctx);
             }
             midi::Event::Key { note: 0, down: true, at } => self.key_down(SRC_MIDI, ctx, at),
             midi::Event::Key { note: 0, down: false, at } => self.key_up(SRC_MIDI, ctx, at),
@@ -292,7 +331,8 @@ impl Keying {
             Some(name) => Line::from(vec![
                 label,
                 Span::styled(format!("● {name}"), bold(ui::OK)),
-                Span::styled(t("  relié en MIDI", "  connected over MIDI"), dim()),
+                // Sur l'écran étroit du mobile, le nom suffit.
+                Span::styled(if ui::mobile() { "" } else { t("  relié en MIDI", "  connected over MIDI") }, dim()),
             ]),
             None => match &self.blocked {
                 Some(name) => Line::from(vec![
@@ -308,10 +348,14 @@ impl Keying {
                 None => Line::from(vec![
                     label,
                     Span::styled(
-                        t(
-                            "○ aucun adaptateur Vail détecté : manipulation au clavier",
-                            "○ no Vail adapter detected: keying with the keyboard",
-                        ),
+                        if ui::mobile() {
+                            t("○ Vail : non branché", "○ Vail: not plugged in")
+                        } else {
+                            t(
+                                "○ aucun adaptateur Vail détecté : manipulation au clavier",
+                                "○ no Vail adapter detected: keying with the keyboard",
+                            )
+                        },
                         dim(),
                     ),
                 ]),
@@ -349,18 +393,13 @@ impl Drop for Keying {
     }
 }
 
-/// Type de manipulateur dont dépend la tolérance automatique. Au doigt, les
-/// éléments sont formés à la main, comme sur un manipulateur droit.
-pub fn keyer(ctx: &Ctx) -> Keyer {
-    if ui::mobile() { Keyer::Straight } else { ctx.cfg.keyer }
-}
-
 /// Sur mobile : les manipulateurs tactiles, en bas de `area`. Deux petites
 /// touches (point, trait) et, sous le pouce, le manipulateur droit. Renvoie
-/// la place qui reste au-dessus. Dans le terminal, renvoie `area`.
-pub fn pads(f: &mut Frame, area: Rect) -> Rect {
+/// la place qui reste au-dessus. Dans le terminal, ou avec un adaptateur
+/// relié (on manipule dessus), renvoie `area`.
+pub fn pads(f: &mut Frame, area: Rect, keys: &Keying) -> Rect {
     const SMALL: u16 = 4;
-    if !ui::mobile() {
+    if !keys.touch() {
         return area;
     }
     let big = (area.height / 4).clamp(4, 8);

@@ -931,6 +931,14 @@ impl Screen for Live {
         }
     }
 
+    fn on_pause(&mut self, ctx: &mut Ctx) {
+        self.keys.pause(ctx);
+    }
+
+    fn on_resume(&mut self, ctx: &mut Ctx) {
+        self.keys.resume(ctx);
+    }
+
     fn on_leave(&mut self, ctx: &mut Ctx) {
         self.keys.leave(ctx);
     }
@@ -977,7 +985,7 @@ impl Screen for Live {
         let mobile = ui::mobile();
         if !matches!(self.phase, Phase::Debrief(_)) {
             // Sur mobile : les touches de manipulation, sous le pouce.
-            area = pads(f, area);
+            area = pads(f, area, &self.keys);
         }
         let width = area.width as usize;
 
@@ -1004,9 +1012,11 @@ impl Screen for Live {
             foot.push(Line::raw(""));
             foot.push(self.status(ctx));
             foot.push(self.keys.input_line());
-            if !mobile {
-                // L'adaptateur MIDI et le rappel des touches : terminal seulement.
+            // Sur mobile sans adaptateur, la place revient au journal.
+            if !self.keys.touch() || self.keys.blocked.is_some() {
                 foot.push(self.keys.adapter_line());
+            }
+            if !mobile {
                 foot.push(Line::styled(
                     if self.keys.straight() {
                         t(

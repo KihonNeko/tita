@@ -117,6 +117,11 @@ pub trait Screen {
     fn on_enter(&mut self, _ctx: &mut Ctx) {}
     /// Appelé quand l'écran est quitté ou recouvert.
     fn on_leave(&mut self, _ctx: &mut Ctx) {}
+    /// L'application passe en arrière-plan (mobile) : rendre ce qui est partagé
+    /// avec les autres applications. L'écran reste ouvert.
+    fn on_pause(&mut self, _ctx: &mut Ctx) {}
+    /// Retour au premier plan. Peut arriver sans `on_pause` (au démarrage).
+    fn on_resume(&mut self, _ctx: &mut Ctx) {}
     /// Touche appuyée (les répétitions et relâchements ne passent pas ici).
     fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Nav;
     /// Touche relâchée — seulement si l'écran a activé le protocole clavier
@@ -285,6 +290,9 @@ impl Shell {
                 self.release(KeyEvent::new(code, KeyModifiers::NONE));
             }
         }
+        if let Some(top) = self.stack.last_mut() {
+            top.on_pause(&mut self.ctx);
+        }
         self.ctx.audio.suspend(true);
         let _ = self.ctx.stats.save();
         let _ = self.ctx.cfg.save();
@@ -293,6 +301,9 @@ impl Shell {
     /// Retour au premier plan après `pause`.
     pub fn resume(&mut self) {
         self.ctx.audio.suspend(false);
+        if let Some(top) = self.stack.last_mut() {
+            top.on_resume(&mut self.ctx);
+        }
     }
 
     /// Fermeture : quitte l'écran courant, coupe le son, enregistre.
@@ -552,9 +563,9 @@ mod tests {
         let mut shell = Shell::new(Ctx::test(), Box::new(modes::send::SendMode::new()));
         let mut term = Terminal::new(TestBackend::new(40, 41)).unwrap();
         let s = frame(&mut shell, &mut term);
-        // Les réglages de l'adaptateur MIDI n'ont pas de sens au doigt.
+        // Sans adaptateur branché, ses réglages n'apparaissent pas.
         assert!(s.contains("Exercice") && s.contains("Vitesse visée") && s.contains("Tolérance"), "{s}");
-        assert!(!s.contains("adaptateur") && !s.contains("Adaptateur"), "{s}");
+        assert!(s.contains("non branché") && !s.contains("Retour sonore") && !s.contains("Iambique"), "{s}");
         // Au doigt, la tolérance automatique est la souple.
         assert!(s.contains("Auto (souple)"), "{s}");
 

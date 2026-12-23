@@ -36,10 +36,16 @@ cargo install --git https://github.com/KihonNeko/tita
 
 The same interface runs on Android (8.0 or later), drawn as a character grid
 and driven by touch: tappable lists, an on-screen keyboard that grows with the
-characters you unlock, and keying pads for the sending mode. A Vail adapter
-plugged into the phone works as a straight key (it stays in keyboard mode:
-MIDI is not used on Android). In the live contact the partner is the scripted
-one: the Claude partner is not available on Android yet.
+characters you unlock, and keying pads for the sending mode. In the live
+contact the partner is the scripted one: the Claude partner is not available on
+Android yet.
+
+A Vail adapter plugged into the phone (USB-C cable or OTG adapter) works as on
+a computer, in **Sending** and in the live contact: it is found by itself, its
+keyer type and sidetone appear in the setup screen, and the keying pads make
+room until you unplug it. This needs Android 10; on Android 8 and 9 the adapter
+stays in keyboard mode and works as a straight key. Some phones have a switch
+for USB accessories (OTG) in their system settings.
 
 Download `tita-…-android.apk` from the
 [releases page](https://github.com/KihonNeko/tita/releases) and open it on your

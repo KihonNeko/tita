@@ -15,7 +15,7 @@
 //! - Linux : lecture/écriture directe de `/dev/snd/midiC*D*` (ALSA rawmidi),
 //!   sans dépendance de compilation.
 //! - Windows / macOS : `midir`.
-//! - Android : rien (l'adaptateur y fonctionne en mode clavier).
+//! - Android : le service MIDI du système, voir `midi_android.rs`.
 
 use crate::i18n::t;
 use serde::{Deserialize, Serialize};
@@ -213,6 +213,18 @@ fn classify(m: [u8; 3]) -> Option<Incoming> {
     }
 }
 
+/// Instant d'un événement daté `stamp` par l'horloge du système, qui marque
+/// `clock` à l'instant `now` (nanosecondes). Un horodatage absent, futur ou
+/// plus vieux que `max` n'est pas cru : l'événement est daté de `now`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn backdate(now: Instant, clock: i64, stamp: i64, max: Duration) -> Instant {
+    if stamp <= 0 || stamp > clock {
+        return now;
+    }
+    let age = Duration::from_nanos((clock - stamp) as u64);
+    if age > max { now } else { now.checked_sub(age).unwrap_or(now) }
+}
+
 /// Le nom du port ressemble-t-il à une carte utilisée par l'adaptateur ?
 fn known(name: &str) -> bool {
     let n = name.to_lowercase();
@@ -232,7 +244,7 @@ pub enum Msg {
     /// Octets reçus d'un port.
     Data { id: String, at: Instant, bytes: Vec<u8> },
     /// Le port ne répond plus.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     Lost(String),
     Setup(Setup),
     Stop,
@@ -561,37 +573,8 @@ mod platform {
 }
 
 #[cfg(target_os = "android")]
-mod platform {
-    //! Pas de MIDI sur Android pour l'instant : l'adaptateur y reste en mode
-    //! clavier, et ses touches Ctrl manipulent comme sur un ordinateur.
-
-    use super::{Backend, Found, Msg, Port};
-    use std::sync::mpsc::Sender;
-
-    pub struct Nothing;
-
-    pub fn backend() -> Nothing {
-        Nothing
-    }
-
-    impl Backend for Nothing {
-        type Port = Nothing;
-
-        fn scan(&mut self) -> Vec<Found> {
-            Vec::new()
-        }
-
-        fn open(&mut self, _found: &Found, _tx: Sender<Msg>) -> Option<Nothing> {
-            None
-        }
-    }
-
-    impl Port for Nothing {
-        fn send(&mut self, _bytes: &[u8]) -> bool {
-            false
-        }
-    }
-}
+#[path = "midi_android.rs"]
+mod platform;
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod platform {
@@ -912,5 +895,17 @@ mod tests {
         assert!(matches!(wait(&|e| matches!(e, Event::Key { .. })), Event::Key { note: 0, down: false, .. }));
         drop(midi);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn system_timestamps_are_used_when_credible() {
+        let now = Instant::now();
+        let max = Duration::from_millis(500);
+        let ms = 1_000_000i64;
+        assert_eq!(backdate(now, 1000 * ms, 988 * ms, max), now - Duration::from_millis(12));
+        // Absent, dans le futur, ou trop vieux : daté à la réception.
+        for stamp in [0, -5, 1001 * ms, 400 * ms] {
+            assert_eq!(backdate(now, 1000 * ms, stamp, max), now, "{stamp}");
+        }
     }
 }

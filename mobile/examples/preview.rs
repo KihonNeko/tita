@@ -42,6 +42,13 @@ fn main() {
     }
 }
 
+/// Le mode émission, comme si un adaptateur Vail était branché.
+fn adapter() -> Box<dyn Screen> {
+    let mut s = modes::send::SendMode::new();
+    s.keys.adapter = Some("Seeed XIAO M0".into());
+    Box::new(s)
+}
+
 /// Une publication fictive, pour montrer l'annonce de mise à jour.
 fn release() -> tita::update::Release {
     tita::update::Release {
@@ -143,6 +150,8 @@ fn shots(dir: &Path, w: usize, h: usize, scale: f32, en: bool) -> Result<(), Box
         ),
         ("12-sending-setup", scene(Box::new(modes::send::SendMode::new()), 10, true, en), keys(vec![KeyCode::Down; 2])),
         ("12b-sending", scene(Box::new(modes::send::SendMode::new()), 10, true, en), keys(vec![KeyCode::Enter])),
+        ("23-adapter-setup", scene(adapter(), 10, true, en), keys(vec![KeyCode::Down; 4])),
+        ("24-adapter-run", scene(adapter(), 10, true, en), keys(vec![KeyCode::Enter])),
         ("19-glossary", scene(Box::new(modes::glossary::Glossary::new()), 10, true, en), keys(chars("QR"))),
         (
             "20-live",

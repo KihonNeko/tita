@@ -12,7 +12,7 @@ use crate::config::{SendKind, Sidetone, Tolerance};
 use crate::data;
 use crate::i18n::t;
 use crate::midi::Keyer;
-use crate::modes::keying::{keyer, pads, Keying, SETUP_DEBOUNCE};
+use crate::modes::keying::{pads, Keying, SETUP_DEBOUNCE};
 use crate::morse::{self, Timing};
 use crate::picker;
 use crate::ui::{self, bold, dim};
@@ -320,13 +320,10 @@ enum Row {
 
 const ROWS: &[Row] = &[Row::Kind, Row::Count, Row::Wpm, Row::Keyer, Row::Tolerance, Row::Sidetone];
 
-/// Sur mobile il n'y a pas d'adaptateur MIDI : ses deux réglages disparaissent.
-const TOUCH_ROWS: &[Row] = &[Row::Kind, Row::Count, Row::Wpm, Row::Tolerance];
-
-/// Lignes de l'écran de préparation.
-fn rows() -> &'static [Row] {
-    if ui::mobile() { TOUCH_ROWS } else { ROWS }
-}
+/// Sur mobile, les deux réglages de l'adaptateur viennent en dernier : ils
+/// n'apparaissent que s'il est relié, sans décaler les autres lignes.
+const MOBILE_ROWS: &[Row] = &[Row::Kind, Row::Count, Row::Wpm, Row::Tolerance, Row::Keyer, Row::Sidetone];
+const ADAPTER_ROWS: usize = 2;
 
 /// Élément suivant (ou précédent) d'une liste, en boucle.
 fn cycle<T: Copy + PartialEq>(all: &[T], cur: T, dir: i32) -> T {
@@ -359,14 +356,17 @@ impl Row {
             Row::Kind => t("Exercice", "Exercise"),
             Row::Count => t("Nombre d'exercices", "Number of exercises"),
             Row::Wpm => t("Vitesse visée", "Target speed"),
+            Row::Keyer if ui::mobile() => t("Manipulateur", "Keyer"),
             Row::Keyer => t("Manipulateur (adaptateur)", "Keyer (adapter)"),
             Row::Tolerance if ui::mobile() => t("Tolérance", "Tolerance"),
             Row::Tolerance => t("Tolérance du décodeur", "Decoder tolerance"),
+            Row::Sidetone if ui::mobile() => t("Retour sonore", "Sidetone"),
             Row::Sidetone => t("Retour sonore (adaptateur)", "Sidetone (adapter)"),
         }
     }
 
-    fn value(self, ctx: &Ctx) -> String {
+    /// `keyer` : le manipulateur en service (voir `Keying::keyer`).
+    fn value(self, ctx: &Ctx, keyer: Keyer) -> String {
         let c = &ctx.cfg;
         match self {
             Row::Kind => match c.send_kind {
@@ -378,14 +378,18 @@ impl Row {
             Row::Count if c.send_kind == SendKind::Free => "—".to_string(),
             Row::Count => c.send_count.to_string(),
             Row::Wpm => crate::tr!("{:.0} mots/min", "{:.0} wpm", send_wpm(ctx)),
+            // Écran étroit : sans la précision entre parenthèses.
+            Row::Keyer if ui::mobile() => c.keyer.label().split(" (").next().unwrap_or_default().to_string(),
             Row::Keyer => c.keyer.label().to_string(),
             Row::Tolerance => match c.send_tolerance {
                 Tolerance::Auto => {
-                    format!("Auto ({})", tolerance_name(Tolerance::Auto.resolve(keyer(ctx))).to_lowercase())
+                    format!("Auto ({})", tolerance_name(Tolerance::Auto.resolve(keyer)).to_lowercase())
                 }
                 other => tolerance_name(other).to_string(),
             },
             Row::Sidetone => match c.sidetone {
+                Sidetone::Computer if ui::mobile() => t("Téléphone", "Phone"),
+                Sidetone::Adapter if ui::mobile() => t("Buzzer adaptateur", "Adapter buzzer"),
                 Sidetone::Computer => t("Ordinateur", "Computer"),
                 Sidetone::Adapter => t("Buzzer de l'adaptateur", "Adapter buzzer"),
             }
@@ -393,7 +397,8 @@ impl Row {
         }
     }
 
-    fn help(self) -> &'static str {
+    /// `touch` : on manipule avec les touches de l'écran, pas sur l'adaptateur.
+    fn help(self, touch: bool) -> &'static str {
         match self {
             Row::Kind => t(
                 "Caractères : un caractère à la fois, parmi ceux que tu as débloqués. Mots : des mots \
@@ -407,7 +412,7 @@ impl Row {
                 "La session s'arrête après ce nombre d'exercices et affiche le bilan. ‹ l'arrête avant.",
                 "The session stops after this many exercises and shows the summary. ‹ stops it earlier.",
             ),
-            Row::Wpm if ui::mobile() => t(
+            Row::Wpm if touch => t(
                 "Vitesse des points et des traits : celle des petites touches, et celle qu'attend \
                  le décodeur sur la grande. Commence lentement : émettre à 12 mots/min proprement \
                  vaut mieux qu'à 20 en bafouillant.",
@@ -415,7 +420,7 @@ impl Row {
                  expects on the big one. Start slowly: sending cleanly at 12 wpm beats stumbling \
                  at 20.",
             ),
-            Row::Tolerance if ui::mobile() => t(
+            Row::Tolerance if touch => t(
                 "Silence à laisser pour qu'un caractère soit décodé, puis pour un espace. Souple : 5 \
                  et 10 points. Standard : 3 et 7. Stricte : 2,5 et 6, au plus près du trafic réel. \
                  Auto : souple, car on manipule ici à la main.",
@@ -450,6 +455,14 @@ impl Row {
                 "Silence to leave for a character to be decoded, then for a space. Relaxed: 5 and \
                  10 dots, for keying by hand. Standard: 3 and 7. Strict: 2.5 and 6, closest to \
                  on-air timing. Auto picks according to the keyer.",
+            ),
+            Row::Sidetone if ui::mobile() => t(
+                "Qui fait le son quand tu manipules sur l'adaptateur. Son buzzer répond sans aucun \
+                 retard ; le son du téléphone arrive un peu après le geste. L'autre est coupé pour \
+                 éviter l'écho. Sur un Vail Lite, le buzzer est une pièce à câbler soi-même.",
+                "What makes the sound when you key on the adapter. Its buzzer answers with no delay \
+                 at all; the phone sound comes slightly after the gesture. The other one is muted to \
+                 avoid an echo. On a Vail Lite the buzzer is a part you wire yourself.",
             ),
             Row::Sidetone => t(
                 "Qui fait le son quand tu manipules sur l'adaptateur. Son buzzer répond sans \
@@ -496,7 +509,7 @@ pub struct SendMode {
     /// Ligne choisie dans l'écran de préparation.
     sel: usize,
     /// Manipulation : clavier, adaptateur, décodeur, retour sonore.
-    keys: Keying,
+    pub keys: Keying,
     /// Exercice en cours (copie du réglage au lancement).
     kind: SendKind,
     words: Vec<&'static str>,
@@ -692,8 +705,19 @@ impl SendMode {
         }
     }
 
+    /// Lignes de l'écran de préparation.
+    fn rows(&self) -> &'static [Row] {
+        if self.keys.touch() {
+            &MOBILE_ROWS[..MOBILE_ROWS.len() - ADAPTER_ROWS]
+        } else if ui::mobile() {
+            MOBILE_ROWS
+        } else {
+            ROWS
+        }
+    }
+
     fn setup_key(&mut self, key: KeyEvent, ctx: &mut Ctx, now: Instant) -> Nav {
-        let n = rows().len();
+        let n = self.rows().len();
         let dir = match key.code {
             KeyCode::Up => {
                 self.sel = (self.sel + n - 1) % n;
@@ -720,7 +744,7 @@ impl SendMode {
             KeyCode::Right => 1,
             _ => return Nav::Stay,
         };
-        let row = rows()[self.sel.min(n - 1)];
+        let row = self.rows()[self.sel.min(n - 1)];
         row.adjust(dir, ctx);
         if matches!(row, Row::Wpm | Row::Keyer | Row::Tolerance) {
             // L'essai en bas de l'écran suit tout de suite les nouveaux réglages.
@@ -784,7 +808,7 @@ impl SendMode {
     fn help_lines(&self, ctx: &Ctx, arrows: bool) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         let mobile = ui::mobile();
-        if mobile {
+        if self.keys.touch() {
             lines.push(Line::styled(
                 t(
                     "Grande touche : appui court = point, long = trait. Petites touches : un point ou un trait à la fois.",
@@ -824,7 +848,7 @@ impl SendMode {
         ));
         // Sur mobile, les deux rappels du clavier n'ont pas lieu d'être.
         lines.retain(|l| !mobile || l.width() > 0);
-        let (char_gap, word_gap) = ctx.cfg.send_tolerance.gaps(keyer(ctx));
+        let (char_gap, word_gap) = ctx.cfg.send_tolerance.gaps(self.keys.keyer(ctx));
         lines.push(Line::styled(
             crate::tr!(
                 "Un silence de {} points termine le caractère, {} points ajoutent un espace.",
@@ -872,9 +896,10 @@ impl SendMode {
                 (t("Échap", "Esc"), t("retour", "back")),
             ],
         );
-        let area = pads(f, area);
-        let rows = rows();
+        let area = pads(f, area, &self.keys);
+        let rows = self.rows();
         let current = rows[self.sel.min(rows.len() - 1)];
+        let keyer = self.keys.keyer(ctx);
         for (i, row) in rows.iter().enumerate() {
             let y = area.y + 2 * i as u16;
             if y >= area.y + area.height {
@@ -882,7 +907,7 @@ impl SendMode {
             }
             let selected = *row == current;
             let rect = ui::card(f, area, y, 1, i, selected);
-            let value = row.value(ctx);
+            let value = row.value(ctx, keyer);
             let (label, value) = if selected {
                 (Span::styled(row.label(), bold(Color::White)), Span::styled(format!("◀ {value} ▶"), bold(ui::ACCENT)))
             } else {
@@ -893,7 +918,8 @@ impl SendMode {
         let used = (2 * rows.len() as u16).min(area.height);
         let rest = Rect { y: area.y + used, height: area.height - used, ..area };
         let lines = vec![
-            Line::styled(current.help(), dim()),
+            self.keys.adapter_line(),
+            Line::styled(current.help(self.keys.touch()), dim()),
             Line::raw(""),
             Line::styled(
                 t("Essai : manipule avant de commencer.", "Try it: key something before you start."),
@@ -923,10 +949,11 @@ impl SendMode {
             ],
         );
         let current = ROWS[self.sel.min(ROWS.len() - 1)];
+        let keyer = self.keys.keyer(ctx);
         let mut lines = vec![self.keys.adapter_line(), Line::raw("")];
         for row in ROWS {
             let label = format!("{:<28}", row.label());
-            let value = row.value(ctx);
+            let value = row.value(ctx, keyer);
             if *row == current {
                 lines.push(Line::from(vec![
                     Span::styled(" ▶ ", bold(ui::ACCENT)),
@@ -940,7 +967,7 @@ impl SendMode {
             }
         }
         lines.push(Line::raw(""));
-        lines.push(Line::styled(current.help(), dim()));
+        lines.push(Line::styled(current.help(self.keys.touch()), dim()));
         lines.push(Line::raw(""));
         lines.push(Line::styled(
             t(
@@ -979,8 +1006,10 @@ impl SendMode {
         let mut area = ui::frame(f, title, &hints);
         let mut lines: Vec<Line> = Vec::new();
         if ui::mobile() {
-            area = pads(f, area);
-        } else {
+            area = pads(f, area, &self.keys);
+        }
+        // Sur mobile sans adaptateur, la place revient à l'exercice.
+        if !self.keys.touch() || self.keys.blocked.is_some() {
             lines.extend([self.keys.adapter_line(), Line::raw("")]);
         }
         if free {
@@ -1081,6 +1110,14 @@ impl Screen for SendMode {
         self.keys.enter(ctx);
     }
 
+    fn on_pause(&mut self, ctx: &mut Ctx) {
+        self.keys.pause(ctx);
+    }
+
+    fn on_resume(&mut self, ctx: &mut Ctx) {
+        self.keys.resume(ctx);
+    }
+
     fn on_leave(&mut self, ctx: &mut Ctx) {
         self.keys.leave(ctx);
         let _ = ctx.cfg.save();
@@ -1099,7 +1136,7 @@ impl Screen for SendMode {
     }
 
     fn on_item(&mut self, index: usize, _ctx: &mut Ctx) -> Nav {
-        if self.phase == Phase::Setup && index < rows().len() {
+        if self.phase == Phase::Setup && index < self.rows().len() {
             self.sel = index;
         }
         Nav::Stay
@@ -1400,7 +1437,7 @@ mod tests {
         // Valeurs hors bornes venues du fichier : ramenées au premier réglage.
         ctx.cfg.send_wpm = 500.0;
         ctx.cfg.send_count = 7;
-        assert_eq!(Row::Wpm.value(&ctx), "35 mots/min");
+        assert_eq!(Row::Wpm.value(&ctx, ctx.cfg.keyer), "35 mots/min");
         Row::Wpm.adjust(-1, &mut ctx);
         Row::Count.adjust(1, &mut ctx);
         assert_eq!((ctx.cfg.send_wpm, ctx.cfg.send_count), (35.0, 20));
@@ -1410,11 +1447,11 @@ mod tests {
         // « Auto » annonce ce qu'il choisit pour le manipulateur réglé.
         ctx.cfg.send_tolerance = Tolerance::Auto;
         ctx.cfg.keyer = Keyer::Straight;
-        assert_eq!(Row::Tolerance.value(&ctx), "Auto (souple)");
+        assert_eq!(Row::Tolerance.value(&ctx, ctx.cfg.keyer), "Auto (souple)");
         ctx.cfg.keyer = Keyer::IambicA;
-        assert_eq!(Row::Tolerance.value(&ctx), "Auto (standard)");
+        assert_eq!(Row::Tolerance.value(&ctx, ctx.cfg.keyer), "Auto (standard)");
         ctx.cfg.send_kind = SendKind::Free;
-        assert_eq!(Row::Count.value(&ctx), "—");
+        assert_eq!(Row::Count.value(&ctx, ctx.cfg.keyer), "—");
     }
 
     #[test]
@@ -1817,7 +1854,7 @@ mod tests {
         }
         for keyer in Keyer::ALL {
             ctx.cfg.keyer = keyer;
-            absent(&Row::Keyer.value(&ctx), &["droit", "électronique", "Iambique", "unique"]);
+            absent(&Row::Keyer.value(&ctx, ctx.cfg.keyer), &["droit", "électronique", "Iambique", "unique"]);
         }
         ctx.cfg.keyer = Keyer::IambicB;
 
@@ -1894,5 +1931,89 @@ mod tests {
         let mut s = running(&mut ctx, false);
         let out = render_to_string(&mut s, &ctx, 80, 24);
         assert!(out.contains("Émission — caractères") && out.contains("À émettre"), "{out}");
+    }
+
+    fn mobile_text(s: &mut SendMode, ctx: &Ctx) -> String {
+        render_to_string(s, ctx, 40, 41)
+    }
+
+    #[test]
+    fn on_mobile_a_plugged_adapter_takes_over_from_the_touch_pads() {
+        ui::touch::set_mobile(true);
+        let mut ctx = Ctx::test();
+        let mut s = SendMode::new();
+        s.on_enter(&mut ctx);
+        let now = Instant::now();
+        let out = mobile_text(&mut s, &ctx);
+        assert!(out.contains("MANIPULATEUR") && out.contains("non branché"), "{out}");
+        assert!(out.contains("Auto (souple)") && !out.contains("Retour sonore"), "{out}");
+        s.sel = 3;
+
+        // Branché : les touches s'effacent, les réglages de l'adaptateur
+        // arrivent à la suite, la ligne choisie reste la même.
+        s.keys.midi_event(midi::Event::Up("Seeed XIAO M0".into()), &ctx, now);
+        let out = mobile_text(&mut s, &ctx);
+        assert!(!out.contains("MANIPULATEUR") && out.contains("● Seeed XIAO M0"), "{out}");
+        assert!(out.contains("Retour sonore") && out.contains("Iambique B"), "{out}");
+        assert!(out.contains("◀ Auto (standard) ▶"), "{out}");
+
+        // L'adaptateur cadence les éléments : E, puis le silence standard.
+        let ev = |note, down, at| midi::Event::Key { note, down, at };
+        s.keys.midi_event(ev(0, true, now), &ctx, now);
+        assert!(ctx.audio.key_is_down());
+        s.keys.midi_event(ev(0, false, now + ms(60)), &ctx, now + ms(60));
+        assert!(!ctx.audio.key_is_down());
+        s.tick(&mut ctx, now + ms(60 + 190));
+        assert_eq!(s.free_text, "E");
+
+        // Pendant l'exercice aussi, le nom de l'adaptateur remplace les touches.
+        s.key(k(KeyCode::Enter), &mut ctx, now + ms(300));
+        let out = mobile_text(&mut s, &ctx);
+        assert!(out.contains("À émettre") && out.contains("● Seeed") && !out.contains("MANIPULATEUR"), "{out}");
+        assert!(!out.contains("Grande touche"), "{out}");
+
+        // Débranché en pleine note : le son s'arrête, les touches reviennent.
+        s.keys.midi_event(ev(0, true, now + ms(400)), &ctx, now + ms(400));
+        s.keys.midi_event(midi::Event::Down, &ctx, now + ms(420));
+        assert!(!ctx.audio.key_is_down());
+        assert!(mobile_text(&mut s, &ctx).contains("MANIPULATEUR"));
+        ui::touch::set_mobile(false);
+    }
+
+    #[test]
+    fn going_to_the_background_gives_the_adapter_back() {
+        ui::touch::set_mobile(true);
+        let mut ctx = Ctx::test();
+        let mut s = SendMode::new();
+        s.on_enter(&mut ctx);
+        let now = Instant::now();
+        s.keys.midi_event(midi::Event::Up("Vail Adapter".into()), &ctx, now);
+        s.keys.midi_event(midi::Event::Key { note: 0, down: true, at: now }, &ctx, now);
+        s.on_pause(&mut ctx);
+        assert!(s.keys.adapter.is_none() && s.keys.midi.is_none() && !ctx.audio.key_is_down());
+        // Au retour l'écran est resté le même ; l'adaptateur sera retrouvé.
+        s.on_resume(&mut ctx);
+        assert!(mobile_text(&mut s, &ctx).contains("préparation"));
+        ui::touch::set_mobile(false);
+    }
+
+    #[test]
+    fn every_setup_value_fits_a_phone() {
+        ui::touch::set_mobile(true);
+        for lang in [crate::config::Lang::Fr, crate::config::Lang::En] {
+            crate::i18n::set(lang);
+            let mut ctx = Ctx::test();
+            for row in MOBILE_ROWS {
+                for _ in 0..12 {
+                    // Nom, une espace, puis « ◀ valeur ▶ », sur 38 colonnes utiles.
+                    let value = row.value(&ctx, ctx.cfg.keyer);
+                    let w = row.label().chars().count() + 1 + value.chars().count() + 4;
+                    assert!(w <= 38, "{} / {value} : {w}", row.label());
+                    row.adjust(1, &mut ctx);
+                }
+            }
+        }
+        crate::i18n::set(crate::config::Lang::Fr);
+        ui::touch::set_mobile(false);
     }
 }
