@@ -1,9 +1,0 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="t.midi">
-  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
-  <application android:label="echo">
-    <service android:name="t.midi.Echo" android:exported="true" android:permission="android.permission.BIND_MIDI_DEVICE_SERVICE">
-      <intent-filter><action android:name="android.media.midi.MidiDeviceService"/></intent-filter>
-      <meta-data android:name="android.media.midi.MidiDeviceService" android:resource="@xml/dev"/>
-    </service>
-  </application>
-</manifest>
