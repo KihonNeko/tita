@@ -14,7 +14,6 @@ sub('mobile/src/window.rs', '            if self.view.compose() {', """         
                 if text != self.shown { log::info!("screen\\n{text}"); self.shown = text; }""")
 sub('mobile/src/window.rs', '    dirty: bool,', '    dirty: bool, shown: String,')
 sub('mobile/src/window.rs', '        dirty: true,\n        last_frame', '        dirty: true, shown: String::new(),\n        last_frame')
-sub('mobile/src/window.rs', '        match event {\n            WindowEvent::CloseRequested', '        log::info!("event {event:?}");\n        match event {\n            WindowEvent::CloseRequested')
 sub('mobile/src/window.rs', '        // Sur Android la surface meurt', '        log::info!("resumed");\n        // Sur Android la surface meurt')
 sub('mobile/src/window.rs', '        self.surface = None;\n        self.view.shell.pause', '        log::info!("suspended");\n        self.surface = None;\n        self.view.shell.pause')
 sub('mobile/src/window.rs', 'let Ok(mut buffer) = surface.buffer_mut() else { return };', 'let mut buffer = match surface.buffer_mut() { Ok(b) => b, Err(e) => { log::info!("buffer_mut {e:?}"); return } };')
